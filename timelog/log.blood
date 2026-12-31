@@ -1,0 +1,13 @@
+/// The time log itself. It needs only `sql.Db`, so any database works.
+namespace timelog
+
+pub fn setup() needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Starts `what` at `now` (Unix seconds), stopping whatever was running.
+pub fn start(_what: str, _now: i64) needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Stops the running entry and returns its name, or `None` if nothing was running.
+pub fn stop(_now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Total time for each name, longest first, counting a running entry up to `now`.
+pub fn report(_now: i64) -> str needs { sql.Db } fails { sql.Error } { fail .Internal }

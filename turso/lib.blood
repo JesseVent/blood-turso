@@ -1,0 +1,33 @@
+/// `sql.Db` over Turso's HTTP protocol (Hrana 3, `/v3/pipeline`).
+namespace turso
+
+/// Which database to use. `url` is `libsql://`, `https://` or `http://`.
+pub struct Config {
+    pub url: str,
+    pub token: str = "",
+    pub timeout_ms: u64 = 30_000,
+}
+
+/// The last error a server sent. `sql.Error` has no room for the message.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: str,
+    pub message: str,
+}
+
+/// Details behind the most recent failed call on this layer.
+pub service ServerErrors {
+    fn last() -> Option<ServerError>
+}
+
+priv fn pipeline_url(_url: str) -> str fails { sql.Error } { fail .Internal }
+
+pub layer Open(_config: Config): sql.Db, ServerErrors needs { http.Client } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Internal }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Internal }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail .Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Internal }
+    fn last() -> Option<ServerError> { .None }
+}

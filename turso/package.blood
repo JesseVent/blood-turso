@@ -1,0 +1,12 @@
+/// Turso and libSQL client: a `sql.Db` layer over `http.Client` (`namespace turso`).
+Package {
+    name: "turso"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_caps: [.Env, .Stdio, .Tty]
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

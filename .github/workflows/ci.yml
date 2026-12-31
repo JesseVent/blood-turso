@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      turso:
+        image: ghcr.io/tursodatabase/libsql-server@sha256:3b0bca083ed804b0c916a26b0b07651432851bbe1a2deeb4a0efc15639f686c7
+        ports: ["18080:8080"]
+    env:
+      TURSO_TEST_URL: http://127.0.0.1:18080
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: blood test
