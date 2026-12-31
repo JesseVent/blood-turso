@@ -36,28 +36,45 @@ pub fn check_site(url: str) -> Check needs { http.Client, std.sys.Clock } {
     Check { url: url.clone(), ok, ms: ms.to_i64(), detail }
 }
 
-priv fn after(site: Site, ok: bool) -> Site {
+/// The state of `site` after a check at `now`.
+priv fn after(site: Site, ok: bool, now: i64) -> Site {
     let fails = if ok { 0 } else { site.fails + 1 }
     let down = if ok { false } else { site.down || fails >= FAILS_BEFORE_DOWN }
-    Site { url: site.url.clone(), fails, down, alerted: site.alerted }
+    let since: Option<i64> = if ok { .None } else { .Some(site.since ?? now) }
+    Site { url: site.url.clone(), fails, down, alerted: site.alerted, paused: false, since }
 }
 
-/// Checks every site once, saves the results, then sends any alerts that are due.
+/// Checks `before` at once, saves the results, then sends any alerts that are due. Returns the
+/// sites that have failed once and are not yet called down.
 ///
 /// Saving comes first, so when this machine is offline nothing is recorded or announced. An alert
 /// is due while `down` and `alerted` differ, so one missed after a save is sent in the next round.
-pub fn round(now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } {
-    let before = sites()?
-    if before.is_empty() { return }
+priv fn check_all(before: Vec<Site>, now: i64) -> Vec<str> needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } {
+    let unsettled: Vec<str> = []
+    if before.is_empty() { return unsettled }
     let checks = std.tasks.par_map(before.view_of(), |s: Site| -> Check { check_site(s.url) })
     let next: Vec<Site> = []
-    for i in 0..before.len() { next.push(after(before[i], checks[i].ok)) }
+    for i in 0..before.len() { next.push(after(before[i], checks[i].ok, now)) }
     save_round(next.view_of(), checks.view_of(), now)?
     for i in 0..next.len() {
         let site = next[i]
+        if site.fails > 0 && !site.down { unsettled.push(site.url.clone()) }
         if site.down == site.alerted { continue }
         let name = short_name(site.url)
         if site.down { Alerts.send("Down: $name", checks[i].detail) } else { Alerts.send("Back up: $name", checks[i].detail) }
         mark_alerted(site)?
     }
+    unsettled
+}
+
+/// Checks every site that is not paused.
+pub fn round(now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } {
+    let _ = check_all(sites()?.filter({ s => !s.paused }), now)?
+}
+
+/// Checks `urls` now, as [[round]] does for every site. Returns the sites with one failure so far.
+pub fn check_now(urls: [str], now: i64) -> Vec<str> needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } {
+    let wanted: Vec<Site> = []
+    for s in sites()? { if !s.paused && urls.to_vec().contains(s.url) { wanted.push(s.clone()) } }
+    check_all(wanted, now)?
 }

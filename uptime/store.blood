@@ -3,7 +3,7 @@ namespace uptime
 
 /// A watched site. `down` is the settled state; `alerted` is the state last announced.
 @derive(sql.Row, Eq, Show)
-pub struct Site { url: str, fails: i64, down: bool, alerted: bool }
+pub struct Site { url: str, fails: i64, down: bool, alerted: bool, paused: bool = false, since: Option<i64> = .None }
 
 /// The result of one check.
 @derive(Eq, Show)
@@ -20,16 +20,18 @@ pub struct Status {
     day: Option<f64>,
     week: Option<f64>,
     recent: Vec<bool>,
+    recent_ms: Vec<i64> = [],
+    paused: bool = false,
 }
 
-/// `uptime_check` keeps each check for the recent strip. `uptime_hour` keeps hourly totals, so a week
-/// of uptime is a few hundred rows to read rather than ten thousand.
+/// `uptime_check` keeps each check for a month. `uptime_hour` keeps hourly totals, so a week of
+/// uptime is a few hundred rows to read rather than ten thousand.
 pub fn setup() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
-        CREATE TABLE IF NOT EXISTS uptime_site(url TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, last_at INTEGER, last_ms INTEGER, last_detail TEXT);
-        CREATE TABLE IF NOT EXISTS uptime_check(id INTEGER PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS uptime_check_at ON uptime_check(at);
-        CREATE TABLE IF NOT EXISTS uptime_hour(url TEXT NOT NULL, hour INTEGER NOT NULL, ok INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(url, hour));
+        CREATE TABLE IF NOT EXISTS uptime_site(url TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, since INTEGER, last_at INTEGER, last_ms INTEGER, last_detail TEXT) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS uptime_check(url TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(url, at)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS uptime_hour(url TEXT NOT NULL, hour INTEGER NOT NULL, ok INTEGER NOT NULL, total INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(url, hour)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS uptime_outage(url TEXT NOT NULL, began_at INTEGER NOT NULL, ended_at INTEGER, reason TEXT NOT NULL, PRIMARY KEY(url, began_at)) WITHOUT ROWID;
         """)?
 }
 
@@ -45,26 +47,36 @@ pub fn remove_site(url: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| {
         let _ = tx.exec(sql"DELETE FROM uptime_check WHERE url = $url")?
         let _ = tx.exec(sql"DELETE FROM uptime_hour WHERE url = $url")?
+        let _ = tx.exec(sql"DELETE FROM uptime_outage WHERE url = $url")?
         tx.exec(sql"DELETE FROM uptime_site WHERE url = $url")? > 0
     })?
 }
 
 pub fn sites() -> Vec<Site> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT url, fails, down, alerted FROM uptime_site ORDER BY url".query_as<Site>()?
+    sql"SELECT url, fails, down, alerted, paused, since FROM uptime_site ORDER BY url".query_as<Site>()?
 }
 
 /// Saves one round of checks made at `now` (Unix seconds) and drops checks older than 30 days.
-/// `sites[i]` is the state after `checks[i]`. A site removed since the round began is skipped.
+/// `sites[i]` is the state after `checks[i]`. A site removed or paused since the round began is
+/// skipped.
 pub fn save_round(sites: [Site], checks: [Check], now: i64) needs { sql.Db } fails { sql.Error } {
     let hour = now / 3600
     let b = sql.batch()
     for i in 0..checks.len() {
         let c = checks[i]
-        let _ = b.exec(sql"UPDATE uptime_site SET fails = ${sites[i].fails}, down = ${sites[i].down}, last_at = $now, last_ms = ${c.ms}, last_detail = ${c.detail} WHERE url = ${c.url}")
-        let _ = b.exec(sql"INSERT INTO uptime_check(url, at, ok) SELECT url, $now, ${c.ok} FROM uptime_site WHERE url = ${c.url}")
-        let _ = b.exec(sql"INSERT INTO uptime_hour(url, hour, ok, total) SELECT url, $hour, ${c.ok}, 1 FROM uptime_site WHERE url = ${c.url} ON CONFLICT(url, hour) DO UPDATE SET ok = ok + excluded.ok, total = total + 1")
+        let s = sites[i]
+        let good_ms = if c.ok { c.ms } else { 0 }
+        let _ = b.exec(sql"UPDATE uptime_site SET fails = ${s.fails}, down = ${s.down}, since = ${s.since}, last_at = $now, last_ms = ${c.ms}, last_detail = ${c.detail} WHERE url = ${c.url} AND paused = 0")
+        let _ = b.exec(sql"INSERT OR REPLACE INTO uptime_check(url, at, ok, ms) SELECT url, $now, ${c.ok}, ${c.ms} FROM uptime_site WHERE url = ${c.url} AND paused = 0")
+        let _ = b.exec(sql"INSERT INTO uptime_hour(url, hour, ok, total, ms) SELECT url, $hour, ${c.ok}, 1, $good_ms FROM uptime_site WHERE url = ${c.url} AND paused = 0 ON CONFLICT(url, hour) DO UPDATE SET ok = ok + excluded.ok, total = total + 1, ms = ms + excluded.ms")
+        let _ = if s.down {
+            b.exec(sql"INSERT INTO uptime_outage(url, began_at, reason) SELECT url, ${s.since ?? now}, ${c.detail} FROM uptime_site WHERE url = ${c.url} AND paused = 0 ON CONFLICT DO NOTHING")
+        } else {
+            b.exec(sql"UPDATE uptime_outage SET ended_at = $now WHERE url = ${c.url} AND ended_at IS NULL")
+        }
+        let _ = b.exec(sql"DELETE FROM uptime_check WHERE url = ${c.url} AND at < ${now - 30 * 86_400}")
+        let _ = b.exec(sql"DELETE FROM uptime_hour WHERE url = ${c.url} AND hour < ${hour - 31 * 24}")
     }
-    let _ = b.exec(sql"DELETE FROM uptime_check WHERE at < ${now - 30 * 86_400}")
     let _ = b.run()?
 }
 
@@ -74,28 +86,34 @@ pub fn mark_alerted(site: Site) needs { sql.Db } fails { sql.Error } {
 }
 
 @derive(sql.Row)
-priv struct Summary { url: str, down: bool, checked_at: Option<i64>, ms: Option<i64>, detail: Option<str>, day: Option<f64>, week: Option<f64> }
+priv struct Summary { url: str, down: bool, checked_at: Option<i64>, ms: Option<i64>, detail: Option<str>, day: Option<f64>, week: Option<f64>, paused: bool }
 
 @derive(sql.Row)
-priv struct Recent { url: str, ok: bool }
+priv struct Recent { url: str, ok: bool, ms: i64 }
 
 /// Every site with its uptime, and its checks from the last hour, oldest first.
 pub fn statuses(now: i64) -> Vec<Status> needs { sql.Db } fails { sql.Error } {
     let day = now / 3600 - 24
     let week = now / 3600 - 168
     let rows = sql"""
-        SELECT s.url AS url, s.down AS down, s.last_at AS checked_at, s.last_ms AS ms, s.last_detail AS detail,
+        SELECT s.url AS url, s.down AS down, s.last_at AS checked_at, s.last_ms AS ms, s.last_detail AS detail, s.paused AS paused,
             sum(CASE WHEN h.hour > $day THEN h.ok END) * 1.0 / sum(CASE WHEN h.hour > $day THEN h.total END) * 100 AS day,
             sum(h.ok) * 1.0 / sum(h.total) * 100 AS week
         FROM uptime_site s LEFT JOIN uptime_hour h ON h.url = s.url AND h.hour > $week
         GROUP BY s.url ORDER BY s.url
         """.query_as<Summary>()?
-    let checks = sql"SELECT url, ok FROM uptime_check WHERE at > ${now - 3600} ORDER BY at".query_as<Recent>()?
+    let checks = sql"SELECT c.url AS url, c.ok AS ok, c.ms AS ms FROM uptime_site s JOIN uptime_check c ON c.url = s.url AND c.at > ${now - 3600} ORDER BY c.at".query_as<Recent>()?
     let out: Vec<Status> = []
     for row in rows {
         let recent: Vec<bool> = []
-        for c in checks { if c.url == row.url { recent.push(c.ok) } }
-        out.push(Status { url: row.url.clone(), down: row.down, checked_at: row.checked_at, ms: row.ms, detail: row.detail.clone(), day: row.day, week: row.week, recent })
+        let recent_ms: Vec<i64> = []
+        for c in checks {
+            if c.url == row.url {
+                recent.push(c.ok)
+                recent_ms.push(c.ms)
+            }
+        }
+        out.push(Status { url: row.url.clone(), down: row.down, checked_at: row.checked_at, ms: row.ms, detail: row.detail.clone(), day: row.day, week: row.week, recent, recent_ms, paused: row.paused })
     }
     out
 }
@@ -105,4 +123,93 @@ pub fn short_name(url: str) -> str {
     let from = (url.find("://") ?? 0) + 3
     let name = url[from..url.len()]
     if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
+}
+
+/// Checks in one slice of time. `ms` is the average response time of those that worked.
+@derive(sql.Row, Eq, Show)
+pub struct Point { at: i64, ok: i64, total: i64, ms: Option<f64> }
+
+/// A stretch of downtime, from the first failed check. `ended_at` is `None` while it lasts.
+@derive(sql.Row, Eq, Show)
+pub struct Outage { began_at: i64, ended_at: Option<i64>, reason: str }
+
+/// What happened to a pasted list of addresses.
+@derive(Eq, Show)
+pub struct Added { added: Vec<str> = [], already: Vec<str> = [], bad: Vec<str> = [], full: bool = false }
+
+pub const MAX_SITES: u64 = 50
+
+/// One way to write each address, or `None` if it is not one a site can have. A name and password
+/// in the address are refused, because the page would show them.
+priv fn tidy(raw: str) -> Option<str> {
+    let full = if raw.contains("://") { raw.clone() } else { "https://$raw" }
+    let end = full.find("#") ?? full.len()
+    let address = full[0..end].clone()
+    let .Ok(u) = try http.parse_url(address) else { return .None }
+    let secure = std.text.ascii_lower_str(full).starts_with("https://")
+    let from = (full.find("://") ?? 0) + 3
+    let rest = full[from..end]
+    let authority = rest[0..rest.find("/") ?? rest.len()]
+    let host = std.text.ascii_lower_str(u.host)
+    if authority.contains("@") || !(host.contains(".") || host == "localhost") { return .None }
+    let scheme = if secure { "https" } else { "http" }
+    let port = if u.port == (if secure { 443u16 } else { 80u16 }) { "" } else { ":${u.port}" }
+    .Some("$scheme://$host$port${u.target}")
+}
+
+/// Adds every web address in `text`, separated by spaces, commas or lines. `https://` is optional.
+pub fn add_many(text: str) -> Added needs { sql.Db } fails { sql.Error } {
+    let known: Vec<str> = []
+    for s in sites()? { known.push(s.url.clone()) }
+    let out = Added {}
+    let b = sql.batch()
+    for word in text.replace(",", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        let .Some(url) = tidy(word) else {
+            out.bad.push(word.clone())
+            continue
+        }
+        if known.contains(url) {
+            out.already.push(url)
+        } else if known.len() >= MAX_SITES {
+            out.full = true
+        } else {
+            let _ = b.exec(sql"INSERT INTO uptime_site(url) VALUES ($url) ON CONFLICT DO NOTHING")
+            known.push(url.clone())
+            out.added.push(url)
+        }
+    }
+    let _ = b.run()?
+    out
+}
+
+/// Pausing forgets any failure in progress, so resuming starts clean.
+pub fn set_paused(url: str, paused: bool, now: i64) needs { sql.Db } fails { sql.Error } {
+    let b = sql.batch()
+    let _ = b.exec(sql"UPDATE uptime_site SET paused = $paused, fails = 0, down = 0, alerted = 0, since = NULL WHERE url = $url")
+    let _ = b.exec(sql"UPDATE uptime_outage SET ended_at = $now WHERE url = $url AND ended_at IS NULL")
+    let _ = b.run()?
+}
+
+/// Five minutes for a day, an hour for a week, four hours for a month.
+pub fn step_for(hours: i64) -> i64 { if hours <= 24 { 300 } else if hours <= 168 { 3_600 } else { 14_400 } }
+
+/// The last `hours` of checks in slices of `step_for(hours)` seconds. Slices with no checks are absent.
+pub fn history(url: str, hours: i64, now: i64) -> Vec<Point> needs { sql.Db } fails { sql.Error } {
+    let step = step_for(hours)
+    let from = now - hours * 3600
+    if hours <= 24 {
+        return sql"SELECT c.at / $step * $step AS at, sum(c.ok) AS ok, count(*) AS total, sum(c.ok * c.ms) * 1.0 / nullif(sum(c.ok), 0) AS ms FROM uptime_check c WHERE c.url = $url AND c.at > $from GROUP BY c.at / $step ORDER BY 1".query_as<Point>()?
+    }
+    sql"SELECT h.hour * 3600 / $step * $step AS at, sum(h.ok) AS ok, sum(h.total) AS total, sum(h.ms) * 1.0 / nullif(sum(h.ok), 0) AS ms FROM uptime_hour h WHERE h.url = $url AND h.hour > ${from / 3600} GROUP BY h.hour * 3600 / $step ORDER BY 1".query_as<Point>()?
+}
+
+/// The latest 20 outages, newest first.
+pub fn outages(url: str) -> Vec<Outage> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT began_at, ended_at, reason FROM uptime_outage WHERE url = $url ORDER BY began_at DESC LIMIT 20".query_as<Outage>()?
+}
+
+/// How many checks removing `url` would delete.
+pub fn count_checks(url: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(sum(total), 0) FROM uptime_hour WHERE url = $url".scalar<i64>()?
 }

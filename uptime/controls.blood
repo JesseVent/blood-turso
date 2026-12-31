@@ -1,0 +1,172 @@
+/// Everything on the page that changes something, wrapped around the read-only [[StatusPage]].
+namespace uptime
+
+/// Pages already drawn, for as long as nothing has changed. An open page asks every few seconds, and
+/// this keeps that from reading the database each time.
+priv struct Drawn { version: u64 = 0, pages: Vec<(str, str)> = [] }
+
+priv fn new_drawn() -> std.sync.Shared<std.sync.Mutex<Drawn>> { std.sync.Shared.new_mutex<Drawn>(Drawn {}) }
+
+priv fn find_drawn(store: std.sync.Shared<std.sync.Mutex<Drawn>>, version: u64, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex(store, { d =>
+        let out: Option<str> = .None
+        if d.version == version { for (k, page) in d.pages { if k == key { out = .Some(page.clone()) } } }
+        out
+    })
+}
+
+priv fn keep_drawn(store: std.sync.Shared<std.sync.Mutex<Drawn>>, version: u64, key: str, page: str) {
+    std.sync.Shared.with_mutex(store, { mut d =>
+        if d.version != version || d.pages.len() >= 20 {
+            d.pages.clear()
+            d.version = version
+        }
+        d.pages.push((key.clone(), page.clone()))
+    })
+}
+
+/// The `Host` a request names, if it is this machine. Another name means a website has pointed its
+/// own address here to get past the browser's rules.
+priv fn local_host(req: http.Request) -> Option<str> {
+    let .Some(host) = req.header("Host") else { return .None }
+    let name = host[0..host.find(":") ?? host.len()]
+    if name == "localhost" || name == "127.0.0.1" { .Some(host) } else { .None }
+}
+
+priv fn refused() -> http.Response { guarded(http.Response.text(403, "This can only be used from its own page.\n")) }
+
+priv fn go(to: str) -> http.Response { guarded(http.Response.empty(303).with_header("Location", to)) }
+
+priv fn field(pairs: Vec<(str, str)>, key: str) -> str { http.Form.get_cloned(pairs.view_of(), key) ?? "" }
+
+/// What the last "add" did, read back from the address. It carries counts and the unreadable words,
+/// and every word is shown as text.
+priv fn notice(req: http.Request) -> html.Html {
+    let lines: Vec<html.Html> = []
+    if query_value(req, "added") is .Some(n) && n != "0" { lines.push(html"<p>Added $n. First results in a few seconds.</p>") }
+    if query_value(req, "already") is .Some(n) && n != "0" { lines.push(html"<p>$n already on the list.</p>") }
+    if query_value(req, "bad") is .Some(words) { lines.push(html"<p class=\"problem\">Not a web address: $words</p>") }
+    if query_value(req, "full") is .Some { lines.push(html"<p class=\"problem\">The list is full at $MAX_SITES sites. Remove one to add another.</p>") }
+    html.when(!lines.is_empty(), || -> html.Html { html"<div class=\"notice\" role=\"status\">${html.join(lines.view_of(), html"")}</div>" })
+}
+
+priv fn add_from(pairs: Vec<(str, str)>) -> http.Response needs { sql.Db, Hub } fails { sql.Error } {
+    let text = ""
+    for (key, value) in pairs { if key == "sites" { text.push("$value\n") } }
+    let out = add_many(text)?
+    Hub.ask(out.added.view_of())
+    let to = "/?added=${out.added.len()}&already=${out.already.len()}"
+    if !out.bad.is_empty() {
+        let words = std.text.join(out.bad, ", ")
+        to.push("&bad=")
+        std.enc.push_percent(mut to, if words.len() > 300 { "${out.bad.len()} entries" } else { words }, .Component)
+    }
+    if out.full { to.push("&full=1") }
+    go(to)
+}
+
+priv fn change(route: u32, body: [u8]) -> http.Response needs { sql.Db, std.sys.Clock, Hub } fails { sql.Error } {
+    let text = std.bytes.to_str(body) catch { std.Malformed { .. } => return guarded(http.Response.text(400, "Unreadable form.\n")) }
+    let pairs = http.Form.parse(text)
+    let url = field(pairs, "url")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    defer Hub.changed()
+    match route {
+        10 => return add_from(pairs)?,
+        11 => {
+            let _ = remove_site(url)?
+            return go("/")
+        }
+        12 => set_paused(url, true, now)?,
+        13 => {
+            set_paused(url, false, now)?
+            Hub.ask([url.clone()])
+        }
+        _ => Hub.ask([url.clone()]),
+    }
+    go(if field(pairs, "back") == "site" { site_link(url) } else { "/" })
+}
+
+priv fn confirm_remove(url: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let known = false
+    for s in sites()? { if s.url == url { known = true } }
+    if !known { return not_watched() }
+    let count = count_checks(url)?
+    let history = if count == 0 { "It has no history yet." } else if count == 1 { "This also deletes its one recorded check." } else { "This also deletes its history of $count checks, and cannot be undone. To keep it, pause the site instead." }
+    guarded(http.Response.html(200, plain_page("Stop watching ${short_name(url)}?", html"""
+        <p>$history</p>
+        <form class="confirm" method="post" action="/remove"><input type="hidden" name="url" value="$url"><button class="danger">Remove</button><a class="button" href="/">Keep it</a></form>
+        """)))
+}
+
+priv fn found_page(user: str) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    let title = "Sites from GitHub"
+    match find_sites(user) {
+        .Problem(why) => guarded(http.Response.html(200, plain_page(title, html"<p class=\"problem\">$why</p>"))),
+        .Sites(urls) => {
+            let known: Vec<str> = []
+            for s in sites()? { known.push(s.url.clone()) }
+            let fresh = urls.filter({ u => !known.contains(u) })
+            if fresh.is_empty() {
+                let why = if urls.is_empty() { "None of $user's own public repositories lists a website." } else { "You already watch every website $user lists." }
+                return guarded(http.Response.html(200, plain_page(title, html"<p>$why</p>")))
+            }
+            let boxes = html.each(fresh.view_of(), |u: str| -> html.Html { html"<li><label><input type=\"checkbox\" name=\"sites\" value=\"$u\" checked> ${short_name(u)}</label></li>" })
+            guarded(http.Response.html(200, plain_page(title, html"""
+                <p>Untick any you don't want to watch.</p>
+                <form method="post" action="/add"><ul class="found">$boxes</ul><button class="main">Watch these</button></form>
+                """)))
+        }
+    }
+}
+
+priv fn draw(req: http.Request) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if req.route_id() == 0 { return .Some(overview(statuses(now)?, notice(req), true).into_str()) }
+    let page = site_page(query_value(req, "url") ?? "", query_hours(req), now, true)?
+    match move page { .Some(p) => .Some(p.into_str()), .None => .None }
+}
+
+priv fn answer(move r: Result<http.Response, sql.Error>) -> http.Response { match move r { .Ok(page) => page, .Err(_) => database_error() } }
+
+pub layer Controls: http.App needs { http.App, sql.Db, http.Client, std.sys.Clock, Hub } {
+    let store: std.sync.Shared<std.sync.Mutex<Drawn>> = new_drawn()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Post, "/add", 10)?
+        b.add(.Post, "/remove", 11)?
+        b.add(.Post, "/pause", 12)?
+        b.add(.Post, "/resume", 13)?
+        b.add(.Post, "/check", 14)?
+        b.add(.Get, "/remove", 15)?
+        b.add(.Get, "/find", 16)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(host) = local_host(req) else { return refused() }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let route = req.route_id()
+        if route >= 10 && route <= 14 {
+            // Browsers name the page a form was sent from, and a page cannot change that.
+            if (req.header("Origin") ?? "") != "http://$host" { return refused() }
+            return answer(try change(route, req.body_bytes()))
+        }
+        if route == 15 { return answer(try confirm_remove(query_value(req, "url") ?? "")) }
+        if route == 16 { return answer(try found_page((query_value(req, "user") ?? "").trim())) }
+        if route > 1 { return http.App.handle(mut req) }
+        let version = Hub.version()
+        let key = "$route ${std.bytes.to_str(req.query()) ?? ""}"
+        if find_drawn(store, version, key) is .Some(page) { return as_page(page) }
+        match (try draw(req)) {
+            .Ok(.Some(page)) => {
+                keep_drawn(store, version, key, page)
+                as_page(page)
+            }
+            .Ok(.None) => not_watched(),
+            .Err(_) => database_error(),
+        }
+    }
+}
+
+priv fn as_page(page: str) -> http.Response { guarded(http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")) }

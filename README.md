@@ -71,15 +71,22 @@ Not supported: embedded replicas, offline sync, and migrations that switch `PRAG
 
 ## Example: an uptime monitor
 
-[`uptime/`](uptime/) watches websites and tells you when one goes down.
+[`uptime/`](uptime/) is a complete app in one small program. It watches websites, tells you when one goes down, and keeps the history in Turso.
 
 ```sh
 blood build uptime.main -o bin/uptime
-bin/uptime add https://example.com
-bin/uptime run        # checks every minute, status page at http://localhost:8090
+bin/uptime run                       # http://localhost:8090
+bin/uptime install SETTINGS_FILE     # Mac only: start at login, restart after a crash
 ```
 
-Two failed checks in a row count as down. You get one alert when a site goes down and one when it comes back: a notification on a Mac, printed text elsewhere. If the database cannot be reached, nothing is recorded or announced. The page has no login, so it listens on this machine only.
+`SETTINGS_FILE` is a shell file that exports `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
+
+- **Add sites** on the page: one address, a pasted list, or the websites on a GitHub account's own repositories.
+- **Each site has a page** with its response time over 24 hours, 7 or 30 days, and its outages.
+- **Down means two failures in a row.** A first failure is checked again after 10 seconds. You get one alert when a site goes down and one when it comes back.
+- **If the database cannot be reached,** nothing is recorded or announced.
+
+It watches up to 50 sites, to stay inside Turso's free plan. The page has no login, so it listens on this machine only and refuses changes sent from any other website.
 
 (`uptime` alone runs the command built into macOS and Linux, so use `bin/uptime`.)
 

@@ -1,0 +1,245 @@
+/// Managing sites from the page, outages, history and charts. Nothing here touches the network.
+namespace uptime
+
+priv const OURS: str = "Origin: http://localhost\r\nContent-Type: application/x-www-form-urlencoded"
+
+priv layer Alerts.Logged: Alerts, Sent {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn send(title: str, _text: str) { std.sync.Shared.with_mutex(log, { mut l => l.push(title.clone()) }) }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(log, { l => l.clone() }) }
+}
+
+priv fn text_of(r: http.Response) -> str { match r.body { .Text(t) => t.clone(), _ => "" } }
+
+priv fn urls() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for s in sites()? { out.push(s.url.clone()) }
+    out
+}
+
+test "a pasted list adds what it can and says what it could not" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        let first = add_many("a.test, https://b.test/path\n\n  http://c.test  nonsense ftp://d.test https://user:pw@e.test A.test")?
+        assert first.added == ["https://a.test/", "https://b.test/path", "http://c.test/"]
+        assert first.bad == ["nonsense", "ftp://d.test", "https://user:pw@e.test"]
+        assert first.already == ["https://a.test/"]
+        let second = add_many("https://b.test/path")?
+        assert second == Added { already: ["https://b.test/path"] }
+        assert urls()? == ["http://c.test/", "https://a.test/", "https://b.test/path"]
+    }
+}
+
+test "the watchlist has a limit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        let list = ""
+        for i in 0..MAX_SITES + 5 { list.push("s$i.test ") }
+        let out = add_many(list)?
+        assert out.full
+        assert out.added.len() == MAX_SITES
+        assert sites()?.len() == MAX_SITES
+    }
+}
+
+test "adding from the page saves the site and asks for a check straight away" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Hub.Memory, StatusPage, Controls } {
+        setup()?
+        let resp = http.call(.Post, "/add", OURS, "sites=a.test%0D%0Anonsense")
+        assert resp.status == 303
+        assert (resp.header("Location") ?? "").starts_with("/?")
+        assert urls()? == ["https://a.test/"]
+        assert Hub.take() == ["https://a.test/"]
+        let page = text_of(http.call(.Get, resp.header("Location") ?? ""))
+        assert page.contains("nonsense")
+        assert page.contains("a.test")
+        assert page.contains("action=\"/add\"")
+    }
+}
+
+test "only the page itself can change anything" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Hub.Memory, StatusPage, Controls } {
+        setup()?
+        assert add_site(A)?
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let body = "url=https%3A%2F%2Fa.test%2F&sites=evil.test"
+        for path in ["/add", "/remove", "/pause", "/resume", "/check"] {
+            for origin in ["", "Origin: https://evil.test\r\n", "Origin: null\r\n", "Origin: http://localhost.evil.test\r\n"] {
+                assert http.call(.Post, path, "$origin$form", body).status == 403
+            }
+            // A name that an attacker points at this machine.
+            assert http.call(.Post, path, "Host: evil.test\r\nOrigin: http://evil.test\r\n$form", body).status == 403
+            assert http.call(.Get, path, "", "").status != 303
+        }
+        assert http.call(.Get, "/", "Host: evil.test").status == 403
+        assert urls()? == [A]
+        assert !sites()?[0].paused
+        assert Hub.take() == []
+    }
+}
+
+test "pause, resume, check and remove work from the page" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Hub.Memory, StatusPage, Controls } {
+        setup()?
+        assert add_site(A)?
+        let body = "url=https%3A%2F%2Fa.test%2F"
+        assert http.call(.Post, "/pause", OURS, body).status == 303
+        assert sites()?[0].paused
+        assert text_of(http.call(.Get, "/")).contains("Paused")
+        assert http.call(.Post, "/resume", OURS, body).status == 303
+        assert !sites()?[0].paused
+        assert Hub.take() == [A]
+        assert http.call(.Post, "/check", OURS, body).status == 303
+        assert Hub.take() == [A]
+        // Removing asks first.
+        assert text_of(http.call(.Get, "/remove?$body")).contains("action=\"/remove\"")
+        assert sites()?.len() == 1
+        assert http.call(.Post, "/remove", OURS, body).status == 303
+        assert sites()?.is_empty()
+    }
+}
+
+test "a paused site is not checked or announced, and resuming starts clean" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Logged } {
+        setup()?
+        assert add_site(A)?
+        site_is(A, 500)
+        round(NOW)?
+        set_paused(A, true, NOW + 30)?
+        let asked = http.ClientStubCtrl.request_count()
+        round(NOW + 60)?
+        assert http.ClientStubCtrl.request_count() == asked
+        set_paused(A, false, NOW + 90)?
+        round(NOW + 120)?
+        assert Sent.all() == []
+        assert !sites()?[0].down
+    }
+}
+
+test "checking now confirms an outage without waiting for the next round" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Logged } {
+        setup()?
+        assert add_site(A)?
+        assert add_site(B)?
+        site_is(A, 500)
+        assert check_now([A], NOW)? == [A]
+        assert check_now([A], NOW + 10)? == []
+        assert Sent.all() == ["Down: a.test"]
+        // The other site was not asked about.
+        assert statuses(NOW + 10)?[1].checked_at == .None
+    }
+}
+
+test "an outage runs from the first failure to the recovery" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Logged } {
+        setup()?
+        assert add_site(A)?
+        site_is(A, 503)
+        round(NOW)?
+        assert outages(A)? == []
+        round(NOW + 60)?
+        round(NOW + 120)?
+        assert outages(A)? == [Outage { began_at: NOW, ended_at: .None, reason: "status 503" }]
+        site_is(A, 200)
+        round(NOW + 180)?
+        round(NOW + 240)?
+        assert outages(A)? == [Outage { began_at: NOW, ended_at: .Some(NOW + 180), reason: "status 503" }]
+        assert remove_site(A)?
+        assert outages(A)? == []
+    }
+}
+
+test "history averages working checks and leaves out empty slices" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        assert add_site(A)?
+        let site = [Site { url: A, fails: 0, down: false, alerted: false }]
+        let start = NOW / 14_400 * 14_400 - 43_200
+        let made: Vec<(i64, bool, i64)> = [(start, true, 100), (start + 60, true, 300), (start + 120, false, 9_000), (start + 7_200, false, 50)]
+        for (at, ok, ms) in made {
+            save_round(site, [Check { url: A, ok, ms, detail: "" }], at)?
+        }
+        assert history(A, 24, NOW)? == [
+            Point { at: start, ok: 2, total: 3, ms: .Some(200.0) },
+            Point { at: start + 7_200, ok: 0, total: 1, ms: .None },
+        ]
+        assert history(A, 168, NOW)? == [
+            Point { at: start, ok: 2, total: 3, ms: .Some(200.0) },
+            Point { at: start + 7_200, ok: 0, total: 1, ms: .None },
+        ]
+        assert history(A, 720, NOW)? == [Point { at: start, ok: 2, total: 4, ms: .Some(200.0) }]
+        assert history(B, 24, NOW)? == []
+    }
+}
+
+priv fn good(at: i64, ms: f64) -> Point { Point { at, ok: 1, total: 1, ms: .Some(ms) } }
+
+test "the line breaks where there is nothing to show" {
+    let bad = Point { at: 200, ok: 0, total: 1, ms: .None }
+    assert line_paths([], 0, 1000, 100, 100.0) == []
+    assert line_paths([bad.clone()], 0, 1000, 100, 100.0) == []
+    assert line_paths([good(0, 50.0)], 0, 1000, 100, 100.0).len() == 1
+    assert line_paths([good(0, 50.0), good(100, 60.0), good(200, 60.0)], 0, 1000, 100, 100.0).len() == 1
+    // A gap in time, then a failed slice.
+    assert line_paths([good(0, 50.0), good(500, 60.0)], 0, 1000, 100, 100.0).len() == 2
+    assert line_paths([good(100, 50.0), bad, good(300, 60.0)], 0, 1000, 100, 100.0).len() == 2
+    assert axis_top(0.0) > 0.0
+    assert axis_top(180.0) == 200.0
+    assert axis_top(200.0) == 200.0
+    assert axis_top(1_300.0) == 2_000.0
+}
+
+test "a site has its own page, and an unknown one is not found" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Hub.Memory, StatusPage, Controls } {
+        setup()?
+        assert add_site(A)?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        save_round([Site { url: A, fails: 0, down: false, alerted: false }], [Check { url: A, ok: true, ms: 123, detail: "status 200" }], now - 60)?
+        for hours in ["24", "168", "720", "nonsense"] {
+            let resp = http.call(.Get, "/site?url=https%3A%2F%2Fa.test%2F&hours=$hours")
+            assert resp.status == 200
+            assert text_of(resp).contains("<svg")
+            assert text_of(resp).contains("action=\"/pause\"")
+        }
+        assert http.call(.Get, "/site?url=https%3A%2F%2Fnope.test%2F").status == 404
+        assert http.call(.Get, "/site").status == 404
+    }
+}
+
+test "websites come from the account's own repositories" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"[{"name":"one","fork":false,"homepage":"https://one.test"},{"name":"two","fork":true,"homepage":"https://two.test"},{"name":"three","fork":false,"homepage":""},{"name":"four","fork":false,"homepage":null},{"name":"five","fork":false,"homepage":"five.test"},{"name":"six","fork":false,"homepage":"https://one.test/"}]"#
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix: "/users/ada/repos" }, 200, reply)
+        assert find_sites("ada") == .Sites(["https://one.test/", "https://five.test/"])
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 404, "{}")
+        assert find_sites("ada") == .Problem("GitHub has no account called ada.")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 403, "{}")
+        assert find_sites("ada") == .Problem("GitHub is limiting requests from this network. Try again in an hour.")
+        let asked = http.ClientStubCtrl.request_count()
+        assert find_sites("../orgs/x") == .Problem("That is not a GitHub username.")
+        assert http.ClientStubCtrl.request_count() == asked
+    }
+}
+
+test "the hub hands over each request once and counts changes" {
+    provide { Hub.Memory } {
+        let v = Hub.version()
+        Hub.ask([A, B])
+        Hub.ask([A])
+        assert Hub.take() == [A, B]
+        assert Hub.take() == []
+        Hub.changed()
+        assert Hub.version() > v
+    }
+}
+
+test "the login item starts the app with its settings and holds no token" {
+    let text = login_item("/Users/ada/a & b/uptime", "/Users/ada/secrets.env", "/Users/ada/Library/Logs/uptime.log")
+    assert text.starts_with("<?xml")
+    assert text.contains("<string>/Users/ada/a &amp; b/uptime</string>")
+    assert text.contains("<string>/Users/ada/secrets.env</string>")
+    assert text.contains("<key>KeepAlive</key>")
+    assert !text.contains("TURSO_AUTH_TOKEN")
+}
