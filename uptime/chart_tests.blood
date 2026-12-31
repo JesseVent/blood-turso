@@ -1,0 +1,32 @@
+/// The drawings must have something in them, not only an empty frame.
+namespace uptime
+
+test "the last hour has one bar for each check, and failures are marked" {
+    let s = Status { url: A, down: false, checked_at: .Some(NOW), ms: .Some(5), detail: .None, day: .None, week: .None, recent: [true, false, true], recent_ms: [100, 5, 200] }
+    let text = strip(s).as_str().to_owned()
+    assert text.split("<rect").len() == 4
+    assert text.split("class=\"failed\"").len() == 2
+    assert text.ends_with("</svg>")
+}
+
+test "the chart draws a line, a target for each slice and a mark for each failure" {
+    let step = step_for(24)
+    let start = NOW / step * step - 3 * step
+    let points = [
+        Point { at: start, ok: 5, total: 5, ms: .Some(120.0) },
+        Point { at: start + step, ok: 5, total: 5, ms: .Some(140.0) },
+        Point { at: start + 2 * step, ok: 0, total: 5, ms: .None },
+    ]
+    let text = chart(points, 24, NOW).as_str().to_owned()
+    assert text.split("class=\"line\"").len() == 2
+    assert text.split("class=\"hit\"").len() == 4
+    assert text.split("class=\"failed\"").len() == 2
+    assert text.contains("5 of 5 checks failed")
+}
+
+test "a site watched for less than the period starts its chart where its history starts" {
+    assert chart_start([], 24, NOW) == NOW - 86_400
+    assert chart_start([Point { at: NOW - 80_000, ok: 1, total: 1, ms: .None }], 24, NOW) == NOW - 80_000
+    // Never less than an hour wide.
+    assert chart_start([Point { at: NOW - 60, ok: 1, total: 1, ms: .None }], 24, NOW) == NOW - 3_600
+}
