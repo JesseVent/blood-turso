@@ -1,0 +1,196 @@
+/// Offline tests: every reply below was recorded from `libsql-server` over `/v3/pipeline`.
+namespace turso
+
+priv const CLOSED: str = r#"{"type":"ok","response":{"type":"close"}}"#
+
+priv fn config() -> Config { Config { url: "http://db.test", token: "secret" } }
+
+/// One pipeline reply; an empty `baton` means the server closed the stream.
+priv fn reply(baton: str, results: str) -> str {
+    let b = if baton.is_empty() { "null" } else { "\"$baton\"" }
+    "{\"baton\":$b,\"base_url\":null,\"results\":[$results]}"
+}
+
+priv fn batch(steps: str, errors: str) -> str {
+    "{\"type\":\"ok\",\"response\":{\"type\":\"batch\",\"result\":{\"step_results\":[$steps],\"step_errors\":[$errors]}}}"
+}
+
+priv fn changed(n: i64) -> str { "{\"cols\":[],\"rows\":[],\"affected_row_count\":$n,\"last_insert_rowid\":null}" }
+
+priv fn last_error() -> ServerError needs { ServerErrors } { ServerErrors.last() ?? ServerError { code: "", message: "" } }
+
+priv fn answer(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v3/pipeline", status, body)
+}
+
+priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } fails { std.Malformed } {
+    match http.ClientStubCtrl.requests()[i].body {
+        .Json { data } => data.clone(),
+        .Text { data } => data.clone(),
+        .Bytes { data } => std.bytes.to_str(data.view_of())?,
+        .Empty => "",
+    }
+}
+
+test "a query sends typed parameters and decodes every value type" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        let row = r#"{"cols":[{"name":"i"},{"name":"s"},{"name":"b"},{"name":"r"},{"name":"z"}],"rows":[[{"type":"integer","value":"9007199254740993"},{"type":"text","value":"a\"b"},{"type":"blob","base64":"AQID/w"},{"type":"float","value":2.5},{"type":"null"}]],"affected_row_count":0}"#
+        answer(200, reply("", "${batch(row, "null")},$CLOSED"))
+        let params = [sql.int(-9223372036854775808), sql.text("it's \"q\"\n"), sql.bytes([1, 2, 3, 255]), sql.real(2.5), sql.null(), sql.bool(true)]
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT ?,?,?,?,?,?", params, 0)? else { assert false; return }
+        assert rows.columns == ["i", "s", "b", "r", "z"]
+        assert rows.items[0].vals == [sql.int(9007199254740993), sql.text("a\"b"), sql.bytes([1, 2, 3, 255]), sql.real(2.5), sql.null()]
+
+        let body = std.json.Value.parse(sent(0)?)?
+        let want = std.json.Value.parse(r#"{"baton":null,"requests":[{"type":"batch","batch":{"steps":[{"stmt":{"sql":"SELECT ?,?,?,?,?,?","want_rows":true,"args":[{"type":"integer","value":"-9223372036854775808"},{"type":"text","value":"it's \"q\"\n"},{"type":"blob","base64":"AQID/w=="},{"type":"float","value":2.5},{"type":"null"},{"type":"integer","value":"1"}]}}]}},{"type":"close"}]}"#)?
+        assert body.encode() == want.encode()
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer secret")
+    }
+}
+
+test "libsql URLs use https and a trailing slash is ignored" {
+    assert pipeline_url("libsql://db-me.turso.io")? == "https://db-me.turso.io/v3/pipeline"
+    assert pipeline_url("http://127.0.0.1:8080/")? == "http://127.0.0.1:8080/v3/pipeline"
+    assert (try pipeline_url("ftp://x")) == .Err(sql.Error.Usage)
+    assert (try pipeline_url("")) == .Err(sql.Error.Usage)
+}
+
+test "a transaction carries each new baton and guards every statement" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        answer(200, reply("b1", batch(changed(0), "null")))
+        let id = sql.Db.begin(.Immediate)?
+        answer(200, reply("b2", batch(changed(3), "null")))
+        let .Exec { changes } = sql.Db.run(.In(id), .Exec, "UPDATE t SET n = 1", [], 0)? else { assert false; return }
+        assert changes == 3
+        answer(200, reply("", "${batch(changed(0), "null")},$CLOSED"))
+        sql.Db.commit(id)?
+
+        assert sent(0)?.contains("BEGIN IMMEDIATE")
+        assert sent(1)?.contains("\"baton\":\"b1\"")
+        assert sent(1)?.contains("is_autocommit")
+        assert sent(2)?.contains("\"baton\":\"b2\"")
+        assert sent(2)?.contains("is_autocommit")
+        assert sent(2)?.contains("COMMIT")
+        assert (try sql.Db.commit(id)) == .Err(sql.Error.Transaction)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a statement skipped because the server ended the transaction fails" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        answer(200, reply("b1", batch(changed(0), "null")))
+        let id = sql.Db.begin(.Deferred)?
+        answer(200, reply("b2", batch("null", "null")))
+        assert (try sql.Db.run(.In(id), .Exec, "INSERT INTO t VALUES (1)", [], 0)) == .Err(sql.Error.Transaction)
+        // The transaction is gone, so nothing more is sent for it.
+        assert (try sql.Db.commit(id)) == .Err(sql.Error.Transaction)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "an expired stream is a transaction error, and a dropped commit is a connection error" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        answer(200, reply("b1", batch(changed(0), "null")))
+        let id = sql.Db.begin(.Deferred)?
+        answer(400, r#"{"message":"The stream has expired due to inactivity","code":"STREAM_EXPIRED"}"#)
+        assert (try sql.Db.commit(id)) == .Err(sql.Error.Transaction)
+        assert last_error().code == "STREAM_EXPIRED"
+
+        answer(200, reply("b1", batch(changed(0), "null")))
+        let again = sql.Db.begin(.Deferred)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Transport { detail: "reset" })
+        let before = http.ClientStubCtrl.request_count()
+        assert (try sql.Db.commit(again)) == .Err(sql.Error.Connection)
+        assert http.ClientStubCtrl.request_count() == before + 1
+    }
+}
+
+test "a failed write is sent once, never retried" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert (try sql.exec("INSERT INTO t VALUES (1)", [])) == .Err(sql.Error.Timeout)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "server errors map onto sql.Error and keep the server's message" {
+    let cases = [
+        ("SQLITE_CONSTRAINT", "SQLite error: UNIQUE constraint failed: t.n", sql.Error.UniqueViolation),
+        ("SQLITE_CONSTRAINT", "SQLite error: FOREIGN KEY constraint failed", sql.Error.ForeignKeyViolation),
+        ("SQLITE_CONSTRAINT", "SQLite error: CHECK constraint failed: k>0", sql.Error.Constraint),
+        ("SQLITE_BUSY", "SQLite error: database is locked", sql.Error.Busy),
+        ("SQL_PARSE_ERROR", "SQL string could not be parsed", sql.Error.Syntax { at: 0 }),
+        ("SQLITE_UNKNOWN", "SQLite error: no such table: nope", sql.Error.Usage),
+        ("ARGS_INVALID", "value for parameter ?1 not found", sql.Error.Usage),
+        ("SQL_MANY_STATEMENTS", "more than one statement", sql.Error.Usage),
+        ("SOMETHING_NEW", "?", sql.Error.Internal),
+    ]
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        for (code, message, want) in cases {
+            answer(200, reply("", "${batch("null", "{\"message\":\"$message\",\"code\":\"$code\"}")},$CLOSED"))
+            assert (try sql.exec("X", [])) == .Err(want)
+            assert last_error().message == message
+        }
+        answer(401, "Unauthorized")
+        assert (try sql.exec("X", [])) == .Err(sql.Error.Connection)
+        assert last_error().code == "HTTP_401"
+    }
+}
+
+test "a batch is one request and stops at the first failure" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        let ops = [
+            sql.BatchOp { kind: .Exec, sql: "A", params: [] },
+            sql.BatchOp { kind: .Exec, sql: "B", params: [sql.int(1)] },
+        ]
+        answer(200, reply("", "${batch("${changed(1)},${changed(2)}", "null,null")},$CLOSED"))
+        assert sql.Db.run_batch(.Auto, ops)? == [.Exec { changes: 1 }, .Exec { changes: 2 }]
+        assert http.ClientStubCtrl.request_count() == 1
+        assert sent(0)?.contains(r#""condition":{"type":"ok","step":0}"#)
+
+        answer(200, reply("", "${batch("${changed(1)},null", r#"null,{"message":"SQLite error: UNIQUE constraint failed: t.n","code":"SQLITE_CONSTRAINT"}"#)},$CLOSED"))
+        assert (try sql.Db.run_batch(.Auto, ops)) == .Err(sql.Error.UniqueViolation)
+    }
+}
+
+test "values the protocol cannot carry are refused before sending" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        assert (try sql.exec("X", [sql.real(1.0 / 0.0)])) == .Err(sql.Error.Usage)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a reply that does not match the request is refused" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        for body in ["not json", "{}", reply("", ""), reply("", batch("", ""))] {
+            answer(200, body)
+            assert (try sql.exec("X", [])) == .Err(sql.Error.Internal)
+        }
+    }
+}
+
+test "a server cannot move the token to an unencrypted address" {
+    provide { http.Client.Stub(.empty()), Open(Config { url: "libsql://db.test", token: "secret" }) } {
+        answer(200, "{\"baton\":\"b1\",\"base_url\":\"http://evil.test\",\"results\":[${batch(changed(0), "null")}]}")
+        assert (try sql.Db.begin(.Deferred)) == .Err(sql.Error.Connection)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a commit that times out is not retried, because it may have been applied" {
+    provide { http.Client.Stub(.empty()), Open(config()) } {
+        let runs: u64 = 0
+        answer(200, reply("b1", batch(changed(0), "null")))
+        let out = try sql.tx_retry(3, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+            runs += 1
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+            .Ok(1)
+        })
+        assert out == .Err(sql.Error.Connection)
+        assert runs == 1
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

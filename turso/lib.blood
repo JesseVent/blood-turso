@@ -2,6 +2,7 @@
 namespace turso
 
 /// Which database to use. `url` is `libsql://`, `https://` or `http://`.
+/// It has no `Show`, so the token cannot end up in a log by accident.
 pub struct Config {
     pub url: str,
     pub token: str = "",
@@ -15,19 +16,199 @@ pub struct ServerError {
     pub message: str,
 }
 
-/// Details behind the most recent failed call on this layer.
+/// Details behind the most recent error the server reported on this layer.
 pub service ServerErrors {
     fn last() -> Option<ServerError>
 }
 
-priv fn pipeline_url(_url: str) -> str fails { sql.Error } { fail .Internal }
+/// An open transaction: the server finds it by `baton`, which changes with every call.
+priv struct OpenTx {
+    id: u64,
+    baton: str,
+    url: str,
+}
 
-pub layer Open(_config: Config): sql.Db, ServerErrors needs { http.Client } {
+priv struct State {
+    next_id: u64 = 1,
+    open: Vec<OpenTx> = [],
+    last_error: Option<ServerError> = .None,
+}
+
+priv struct Session {
+    config: Config,
+    url: str,
+}
+
+priv fn new_session(config: Config) -> Session fails { sql.Error } {
+    Session { url: pipeline_url(config.url)?, config: config.clone() }
+}
+
+priv fn note(state: std.sync.Mutex<State>, move e: ServerError) -> sql.Error {
+    let kind = error_kind(e)
+    std.sync.Mutex.with<State, ()>(state, |mut st: State| { st.last_error = .Some(e.clone()) })
+    kind
+}
+
+/// Removes the transaction while a call uses it. A call that fails to put it back has lost it.
+priv fn take_tx(state: std.sync.Mutex<State>, id: u64) -> OpenTx fails { sql.Error } {
+    let found = std.sync.Mutex.with<State, Option<OpenTx>>(state, |mut st: State| -> Option<OpenTx> {
+        for i in 0..st.open.len() {
+            if st.open[i].id == id { return try { .Some(st.open.swap_remove(i)?) } catch { std.NotFound => .None } }
+        }
+        .None
+    })
+    let .Some(tx) = found else { fail .Transaction }
+    tx
+}
+
+priv fn put_tx(state: std.sync.Mutex<State>, move tx: OpenTx) {
+    std.sync.Mutex.with<State, ()>(state, |mut st: State| { st.open.push(tx.clone()) })
+}
+
+/// Sends one request exactly once. It never retries: a lost reply may belong to a write that ran.
+priv fn send(state: std.sync.Mutex<State>, session: Session, url: str, move body: str) -> Reply needs { http.Client } fails { sql.Error } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: session.config.timeout_ms })
+    if !session.config.token.is_empty() {
+        req = req.with_bearer(session.config.token) catch { _ => fail .Usage }
+    }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .Timeout,
+        _ => fail .Connection,
+    }
+    let text = resp.text() catch { _ => fail .Internal }
+    if resp.is_ok() { return read_reply(text)? }
+    let parsed = (try std.json.Value.parse(text)).ok()
+    if parsed is .Some(v) && read_server_error(v) is .Some(e) {
+        let kind = note(state, e)
+        if kind is .Transaction { fail .Transaction }
+    } else {
+        let _ = note(state, ServerError { code: "HTTP_${resp.status}", message: text })
+    }
+    fail .Connection
+}
+
+/// The address for the next call on this stream. The server may move it, but not off TLS, because
+/// the token goes with it.
+priv fn next_url(current: str, reply: Reply) -> str fails { sql.Error } {
+    let .Some(moved) = reply.base_url else { return current.clone() }
+    let next = pipeline_url(moved)?
+    if current.starts_with("https://") && !next.starts_with("https://") { fail .Connection }
+    next
+}
+
+/// Reads a batch reply: one output for each of `ops`, or the first error. A step that neither ran
+/// nor failed was skipped by its transaction guard.
+priv fn read_steps(state: std.sync.Mutex<State>, reply: Reply, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+    let first = reply.results[0]
+    if first.get_view("error") is .Some(err) {
+        let .Some(e) = read_server_error(err) else { fail .Internal }
+        fail note(state, e)
+    }
+    let .Some(response) = first.get_view("response") else { fail .Internal }
+    let .Some(result) = response.get_view("result") else { fail .Internal }
+    let .Some(oks) = result.get_view("step_results") else { fail .Internal }
+    let .Some(errors) = result.get_view("step_errors") else { fail .Internal }
+    if oks.len() != ops.len() || errors.len() != ops.len() { fail .Internal }
+    let out: Vec<sql.BatchOut> = []
+    for i in 0..ops.len() {
+        if errors.at_view(i) is .Some(err) && read_server_error(err) is .Some(e) { fail note(state, e) }
+        let .Some(ok) = oks.at_view(i) else { fail .Internal }
+        if ok.is_null() { fail .Transaction }
+        out.push(read_output(ok, ops[i].kind)?)
+    }
+    out
+}
+
+priv fn op(kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOp {
+    sql.BatchOp { kind, sql: s.clone(), params: params.to_vec() }
+}
+
+priv fn run_ops(state: std.sync.Mutex<State>, session: Session, scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { http.Client } fails { sql.Error } {
+    if ops.len() == 0 { return [] }
+    let .In(id) = scope else {
+        let reply = send(state, session, session.url, pipeline_body(.None, steps_request(ops, false)?, true))?
+        return read_steps(state, reply, ops)?
+    }
+    let request = steps_request(ops, true)?
+    let tx = take_tx(state, id)?
+    let reply = send(state, session, tx.url, pipeline_body(.Some(tx.baton), request, false))?
+    let out = try read_steps(state, reply, ops)
+    // A failed statement leaves the transaction usable, unless the server ended it.
+    if reply.baton is .Some(baton) && !(out is .Err(.Transaction)) {
+        put_tx(state, OpenTx { id, baton: baton.clone(), url: next_url(tx.url, reply)? })
+    }
+    match move out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn begin_tx(state: std.sync.Mutex<State>, session: Session, mode: sql.TxMode) -> u64 needs { http.Client } fails { sql.Error } {
+    let ops = [op(.Exec, match mode {
+        .Deferred | .ReadOnly => "BEGIN DEFERRED",
+        .Immediate => "BEGIN IMMEDIATE",
+        .Exclusive => "BEGIN EXCLUSIVE",
+    }, [])]
+    let reply = send(state, session, session.url, pipeline_body(.None, steps_request(ops, false)?, false))?
+    let _ = read_steps(state, reply, ops)?
+    let .Some(baton) = reply.baton else { fail .Transaction }
+    let url = next_url(session.url, reply)?
+    std.sync.Mutex.with<State, u64>(state, |mut st: State| -> u64 {
+        let id = st.next_id
+        st.next_id += 1
+        st.open.push(OpenTx { id, baton: baton.clone(), url: url.clone() })
+        id
+    })
+}
+
+/// Ends the transaction and its stream. Afterwards `id` is unknown, whatever happened.
+priv fn end_tx(state: std.sync.Mutex<State>, session: Session, id: u64, s: str) needs { http.Client } fails { sql.Error } {
+    let tx = take_tx(state, id)?
+    let ops = [op(.Exec, s, [])]
+    let reply = send(state, session, tx.url, pipeline_body(.Some(tx.baton), steps_request(ops, true)?, true)) catch {
+        // A commit whose reply was lost may have been applied. `sql.tx_retry` runs the block again
+        // on `Timeout`, which could apply it twice, so report an error it does not retry.
+        sql.Error.Timeout => fail .Connection,
+        e => fail e,
+    }
+    let _ = read_steps(state, reply, ops)?
+}
+
+priv fn run_script(state: std.sync.Mutex<State>, session: Session, s: str) needs { http.Client } fails { sql.Error } {
+    let reply = send(state, session, session.url, pipeline_body(.None, script_request(s), true))?
+    if reply.results[0].get_view("error") is .Some(err) {
+        let .Some(e) = read_server_error(err) else { fail .Internal }
+        fail note(state, e)
+    }
+}
+
+priv fn last_server_error(state: std.sync.Mutex<State>) -> Option<ServerError> {
+    std.sync.Mutex.with<State, Option<ServerError>>(state, |mut st: State| -> Option<ServerError> { st.last_error.clone() })
+}
+
+priv fn drop_state(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// A Turso database as `sql.Db`. Bring any `http.Client`; that choice also decides the TLS library.
+///
+/// - Nothing is retried. `Timeout` or `Connection` on a write means it may or may not have run;
+///   `Connection` from a commit means the same for the whole transaction.
+/// - `Transaction` means the server ended the transaction and none of it was applied. Turso does
+///   that when one stays open for more than about 5 seconds.
+/// - Use one transaction from one task at a time. An overlapping call fails with `Transaction`.
+/// - `exec_script` is not atomic.
+pub layer Open(config: Config): sql.Db, ServerErrors needs { http.Client } fails { sql.Error } {
+    let session: Session = new_session(config)?
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new(State {})
+    defer drop_state(move state)
+
     fn dialect() -> sql.Dialect { .Sqlite }
-    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Internal }
-    fn exec_script(_s: str) fails { sql.Error } { fail .Internal }
-    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Internal }
-    fn commit(_tx_id: u64) fails { sql.Error } { fail .Internal }
-    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Internal }
-    fn last() -> Option<ServerError> { .None }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let out = run_ops(state, session, tx, [op(kind, s, params)])?
+        out.pop() catch { std.NotFound => fail .Internal }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { run_ops(state, session, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { run_script(state, session, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin_tx(state, session, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { end_tx(state, session, tx_id, "COMMIT")? }
+    fn rollback(tx_id: u64) fails { sql.Error } { end_tx(state, session, tx_id, "ROLLBACK")? }
+    fn last() -> Option<ServerError> { last_server_error(state) }
 }

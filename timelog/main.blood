@@ -1,13 +1,61 @@
+/// `timelog start NAME`, `timelog stop`, `timelog report`.
 namespace timelog
 
-pub fn greet() -> str {
-    "hello from timelog\n"
+priv const USAGE: str = "usage: timelog start NAME | stop | report\nneeds TURSO_DATABASE_URL, and TURSO_AUTH_TOKEN for Turso Cloud"
+
+priv fn run(args: Vec<str>, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    setup()?
+    match args[0] {
+        "start" => {
+            start(args[1], now)?
+            "started ${args[1]}\n"
+        }
+        "stop" => match stop(now)? { .Some(name) => "stopped $name\n", .None => "nothing was running\n" },
+        _ => report(now)?,
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn valid(args: Vec<str>) -> bool {
+    if args.len() == 2 { return args[0] == "start" && !args[1].is_empty() }
+    args.len() == 1 && (args[0] == "stop" || args[0] == "report")
 }
 
-test "greets" {
-    assert greet() == "hello from timelog\n"
+priv fn print_result(args: Vec<str>, now: i64) -> u8 needs { sql.Db, turso.ServerErrors, std.sys.Stdio } {
+    match (try run(args, now)) {
+        .Ok(text) => {
+            std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+            0
+        }
+        .Err(e) => {
+            let detail = match turso.ServerErrors.last() { .Some(s) => ": ${s.message}", .None => "" }
+            std.sys.Stdio.eprintln("timelog: $e$detail")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let url = std.sys.Env.var("TURSO_DATABASE_URL") ?? ""
+        if !valid(args) || url.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let config = turso.Config { url, token: std.sys.Env.var("TURSO_AUTH_TOKEN") ?? "" }
+        // Plain HTTP and private addresses are only for a server on this machine.
+        let local = config.url.starts_with("http://127.0.0.1:") || config.url.starts_with("http://localhost:")
+        let transport = http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        try {
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(transport), turso.Open(config) } {
+                print_result(args, now)
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("timelog: $e")
+                1
+            }
+        }
+    }
 }

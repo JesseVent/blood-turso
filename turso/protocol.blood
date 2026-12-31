@@ -1,0 +1,182 @@
+/// Hrana 3 JSON: writes pipeline requests and reads their replies. No I/O.
+///
+/// Every statement is a `batch` step, because only batch steps can carry a condition, and inside a
+/// transaction that condition is what stops a write from committing alone (see [[steps_request]]).
+namespace turso
+
+/// One decoded pipeline reply. `baton` is `None` once the server has closed the stream.
+priv struct Reply {
+    baton: Option<str>,
+    base_url: Option<str>,
+    results: Vec<std.json.Value>,
+}
+
+priv fn pipeline_url(url: str) -> str fails { sql.Error } {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let base = if url.starts_with("libsql://") && end > 9 { "https://${url[9..end]}" } else { url[0..end].clone() }
+    let scheme = if base.starts_with("https://") { 8 } else if base.starts_with("http://") { 7 } else { fail .Usage }
+    if base.len() == scheme { fail .Usage }
+    "$base/v3/pipeline"
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: sql.Val) fails { sql.Error } {
+    match v {
+        .Null => out.push_str(r#"{"type":"null"}"#),
+        .Bool(b) => out.push_str(if b { r#"{"type":"integer","value":"1"}"# } else { r#"{"type":"integer","value":"0"}"# }),
+        // A string, because a JSON number loses digits above 2^53.
+        .Int(i) => out.push_str("{\"type\":\"integer\",\"value\":\"$i\"}"),
+        .Real(f) => {
+            // JSON has no NaN or infinity.
+            if f - f != 0.0 { fail .Usage }
+            out.push_str("{\"type\":\"float\",\"value\":${std.json.Value.from_f64(f).encode()}}")
+        }
+        .Text(s) => {
+            out.push_str(r#"{"type":"text","value":"#)
+            std.json.push_str(mut out, s)
+            out.push_str("}")
+        }
+        .Bytes(b) => out.push_str("{\"type\":\"blob\",\"base64\":\"${std.enc.base64_str(b.view_of(), .Standard)}\"}"),
+        .Ext { .. } => fail .Usage,
+    }
+}
+
+/// A batch that runs `ops` in order and skips the rest after a failure. With `in_tx`, each step
+/// also requires that a transaction is still open: a server that times a transaction out keeps the
+/// connection, so an unguarded statement would then run and commit alone.
+priv fn steps_request(ops: [sql.BatchOp], in_tx: bool) -> str fails { sql.Error } {
+    let open = r#"{"type":"not","cond":{"type":"is_autocommit"}}"#
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"type":"batch","batch":{"steps":["#)
+    for i in 0..ops.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{")
+        if i > 0 && in_tx {
+            out.push_str("\"condition\":{\"type\":\"and\",\"conds\":[{\"type\":\"ok\",\"step\":${i - 1}},$open]},")
+        } else if i > 0 {
+            out.push_str("\"condition\":{\"type\":\"ok\",\"step\":${i - 1}},")
+        } else if in_tx {
+            out.push_str("\"condition\":$open,")
+        }
+        out.push_str(r#""stmt":{"sql":"#)
+        std.json.push_str(mut out, ops[i].sql)
+        out.push_str(if ops[i].kind is .Exec { r#","want_rows":false,"args":["# } else { r#","want_rows":true,"args":["# })
+        for j in 0..ops[i].params.len() {
+            if j > 0 { out.push_str(",") }
+            push_value(mut out, ops[i].params[j])?
+        }
+        out.push_str("]}}")
+    }
+    out.push_str("]}}")
+    out.to_str() catch { std.Malformed { .. } => fail .Internal }
+}
+
+priv fn script_request(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"type":"sequence","sql":"#)
+    std.json.push_str(mut out, s)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// The body for one pipeline call. With `close`, the server drops the stream afterwards.
+priv fn pipeline_body(baton: Option<str>, request: str, close: bool) -> str {
+    let b = match baton { .Some(b) => std.json.encode<str>(b), .None => "null" }
+    let end = if close { r#",{"type":"close"}"# } else { "" }
+    "{\"baton\":$b,\"requests\":[$request$end]}"
+}
+
+priv fn text_field(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+priv fn read_reply(body: str) -> Reply fails { sql.Error } {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .Internal }
+    let .Some(list) = v.get_view("results") else { fail .Internal }
+    let results: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(r) { results.push(r.to_owned()) }
+    }
+    if results.len() == 0 { fail .Internal }
+    Reply { baton: text_field(v, "baton"), base_url: text_field(v, "base_url"), results }
+}
+
+/// Reads `{"message", "code"}`.
+priv fn read_server_error(v: view std.json.Value) -> Option<ServerError> {
+    let .Some(message) = text_field(v, "message") else { return .None }
+    .Some(ServerError { code: text_field(v, "code") ?? "", message })
+}
+
+/// The server sends one code for every constraint, so the kind comes from SQLite's own message.
+priv fn error_kind(e: ServerError) -> sql.Error {
+    let code = e.code
+    if code.starts_with("SQLITE_CONSTRAINT") {
+        if e.message.contains("UNIQUE constraint failed") || e.message.contains("PRIMARY KEY constraint failed") { return .UniqueViolation }
+        if e.message.contains("FOREIGN KEY constraint failed") { return .ForeignKeyViolation }
+        return .Constraint
+    }
+    if code.starts_with("SQLITE_BUSY") || code.starts_with("SQLITE_LOCKED") { return .Busy }
+    match code {
+        "SQL_PARSE_ERROR" | "SQL_INPUT_ERROR" => .Syntax { at: 0 },
+        "TRANSACTION_TIMEOUT" | "TRANSACTION_BUSY" | "STREAM_EXPIRED" => .Transaction,
+        // The server reports a missing table or column as SQLITE_UNKNOWN or SQLITE_ERROR.
+        "SQLITE_UNKNOWN" | "SQLITE_ERROR" | "ARGS_INVALID" | "SQL_MANY_STATEMENTS" | "SQL_NO_STATEMENT" => .Usage,
+        _ => .Internal,
+    }
+}
+
+priv fn read_value(v: view std.json.Value) -> sql.Val fails { sql.Error } {
+    match text_field(v, "type") ?? "" {
+        "null" => .Null,
+        "integer" => {
+            let .Some(s) = text_field(v, "value") else { fail .Decode }
+            .Int(std.num.parse_i64(s) catch { _ => fail .Decode })
+        }
+        "float" => {
+            let .Some(n) = v.get_view("value") else { fail .Decode }
+            // The server sends infinity as null, which would otherwise look like a NULL.
+            let .Some(f) = n.as_f64() else { fail .Decode }
+            .Real(f)
+        }
+        "text" => {
+            let .Some(s) = text_field(v, "value") else { fail .Decode }
+            .Text(s)
+        }
+        "blob" => {
+            let .Some(s) = text_field(v, "base64") else { fail .Decode }
+            // Servers leave the padding off.
+            let end = s.len()
+            while end > 0 && s.byte(end - 1) == '=' { end -= 1 }
+            .Bytes(std.enc.base64_decode_vec(std.bytes.of_str(s[0..end]).view_of(), .StandardNoPad) catch { std.Malformed { .. } => fail .Decode })
+        }
+        _ => fail .Decode,
+    }
+}
+
+priv fn read_output(v: view std.json.Value, kind: sql.BatchKind) -> sql.BatchOut fails { sql.Error } {
+    if kind is .Exec {
+        let .Some(n) = v.get_view("affected_row_count") else { fail .Internal }
+        let .Some(changes) = n.as_i64() else { fail .Internal }
+        return .Exec { changes }
+    }
+    let .Some(cols) = v.get_view("cols") else { fail .Internal }
+    let .Some(rows) = v.get_view("rows") else { fail .Internal }
+    let columns: Vec<str> = []
+    for i in 0..cols.len() {
+        let .Some(col) = cols.at_view(i) else { fail .Internal }
+        columns.push(text_field(col, "name") ?? "")
+    }
+    let items: Vec<sql.Record> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail .Internal }
+        let vals: Vec<sql.Val> = []
+        for j in 0..row.len() {
+            let .Some(cell) = row.at_view(j) else { fail .Internal }
+            vals.push(read_value(cell)?)
+        }
+        if vals.len() != columns.len() { fail .Internal }
+        items.push(sql.Record { vals })
+    }
+    .Rows { rows: sql.Rows { columns, items } }
+}

@@ -1,0 +1,69 @@
+/// Tests against a real server. Set `TURSO_TEST_URL` to an empty, disposable database to run them:
+/// `docker run --rm -p 127.0.0.1:18080:8080 ghcr.io/tursodatabase/libsql-server`
+namespace turso
+
+@derive(sql.Row, Eq, Show)
+priv struct Item { id: i64, name: str, data: Vec<u8> }
+
+priv const SCHEMA: str = "DROP TABLE IF EXISTS child; DROP TABLE IF EXISTS item; CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT UNIQUE, data BLOB); CREATE TABLE child(item_id INTEGER REFERENCES item(id))"
+
+priv fn plain_http() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+priv fn names() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for item in sql.query_as<Item>("SELECT id, name, data FROM item ORDER BY id", [])? { out.push(item.name.clone()) }
+    out
+}
+
+priv fn add(name: str) -> sql.Query { sql"INSERT INTO item(name, data) VALUES ($name, x'01')" }
+
+test "live: a real server" {
+    provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("TURSO_TEST_URL") else { return }
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(plain_http()), Open(Config { url }) } {
+            sql.exec_script(SCHEMA)?
+
+            // Values survive the round trip, including integers a JSON number would round.
+            let big = 9007199254740993
+            assert sql.exec("INSERT INTO item VALUES (?, ?, ?)", [sql.int(big), sql.text("héllo \"q\"\n"), sql.bytes([0, 255, 16])])? == 1
+            assert sql.query_one<Item>("SELECT * FROM item WHERE id = ?", [sql.int(big)])? == Item { id: big, name: "héllo \"q\"\n", data: [0, 255, 16] }
+
+            // Errors keep their kind.
+            assert (try sql.exec("INSERT INTO item(name) VALUES (?)", [sql.text("héllo \"q\"\n")])) == .Err(sql.Error.UniqueViolation)
+            assert (try sql.exec("INSERT INTO child VALUES (1)", [])) == .Err(sql.Error.ForeignKeyViolation)
+            assert (try sql.exec("SELEC 1", [])) is .Err(.Syntax { .. })
+            assert last_error().message.contains("syntax error")
+            sql.exec("DELETE FROM item", [])?
+
+            // A transaction commits together, and a failed one leaves nothing.
+            sql.tx { tx =>
+                tx.exec(add("one"))?
+                tx.exec(add("two"))?
+            }?
+            let failed = try sql.tx { tx =>
+                tx.exec(add("three"))?
+                tx.exec(add("one"))?
+            }
+            assert failed.is_err()
+            assert names()? == ["one", "two"]
+        }
+    }
+}
+
+test "live: a transaction the server timed out cannot be half applied" {
+    provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("TURSO_TEST_URL") else { return }
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(plain_http()), Open(Config { url }) } {
+            sql.exec_script("DROP TABLE IF EXISTS slow; CREATE TABLE slow(name TEXT)")?
+            let id = sql.Db.begin(.Immediate)?
+            sql.Db.run(.In(id), .Exec, "INSERT INTO slow VALUES ('first')", [], 0)?
+            // Waits about 5 s for the lock, then the server ends the transaction above.
+            sql.exec("INSERT INTO slow VALUES ('other')", [])?
+            assert (try sql.Db.run(.In(id), .Exec, "INSERT INTO slow VALUES ('late')", [], 0)) == .Err(sql.Error.Transaction)
+            assert (try sql.Db.commit(id)) == .Err(sql.Error.Transaction)
+            assert sql.scalar<i64>("SELECT count(*) FROM slow", [])? == 1
+        }
+    }
+}
