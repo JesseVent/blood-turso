@@ -1,0 +1,20 @@
+/// Connects the page to the checker inside one process.
+namespace uptime
+
+pub shareable service Hub {
+    /// Asks for these sites to be checked now.
+    fn ask(urls: [str])
+    /// Takes everything asked for since the last call.
+    fn take() -> Vec<str>
+    /// Says that the stored data changed.
+    fn changed()
+    /// Goes up with every change, so a page knows when to read the database again.
+    fn version() -> u64
+}
+
+pub layer Hub.Memory: Hub {
+    fn ask(_urls: [str]) {}
+    fn take() -> Vec<str> { [] }
+    fn changed() {}
+    fn version() -> u64 { 0 }
+}

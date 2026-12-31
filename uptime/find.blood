@@ -1,0 +1,11 @@
+/// Finds the websites a GitHub account lists on its own public repositories.
+namespace uptime
+
+@derive(Eq, Show)
+pub enum Found {
+    Sites(Vec<str>),
+    /// Why there is no list, in words for the page.
+    Problem(str),
+}
+
+pub fn find_sites(_user: str) -> Found needs { http.Client } { .Problem("") }

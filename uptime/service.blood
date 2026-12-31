@@ -1,0 +1,5 @@
+/// Starts the app at login on a Mac.
+namespace uptime
+
+/// The launchd file. The settings file is loaded when the app starts, so no secret is copied here.
+pub fn login_item(_program: str, _settings: str, _log: str) -> str { "" }

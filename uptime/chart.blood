@@ -1,0 +1,9 @@
+/// Charts drawn as SVG on the server.
+namespace uptime
+
+/// SVG paths for the response times, in a box 1000 wide and 200 high. A slice with no checks, or
+/// none that worked, breaks the line. `top` is the value at the top of the box.
+pub fn line_paths(_points: [Point], _from: i64, _to: i64, _step: i64, _top: f64) -> Vec<str> { [] }
+
+/// A round number at or above `ms` for the top of the axis.
+pub fn axis_top(_ms: f64) -> f64 { 0.0 }

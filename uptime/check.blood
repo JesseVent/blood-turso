@@ -61,3 +61,6 @@ pub fn round(now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tas
         mark_alerted(site)?
     }
 }
+
+/// Checks `urls` now, as [[round]] does for every site. Returns the sites with one failure so far.
+pub fn check_now(_urls: [str], _now: i64) -> Vec<str> needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } { fail .Internal }

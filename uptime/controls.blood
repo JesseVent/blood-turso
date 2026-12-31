@@ -1,0 +1,7 @@
+/// Everything on the page that changes something, wrapped around the read-only [[StatusPage]].
+namespace uptime
+
+pub layer Controls: http.App needs { http.App, sql.Db, http.Client, std.sys.Clock, Hub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req) }
+}
