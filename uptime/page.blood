@@ -12,7 +12,7 @@ priv fn percent(p: Option<f64>) -> str {
     let .Some(n) = p else { return "–" }
     // 99.996 must not round up to a perfect score.
     if n < 100.0 && n > 99.99 { return "99.99%" }
-    if n == 100.0 { "100%" } else { "${html.format_f64(n, 2)}%" }
+    if n == 100.0 { "100%" } else if n == 0.0 { "0%" } else { "${html.format_f64(n, 2)}%" }
 }
 
 /// Seconds as "3 min" or "2 h 5 min".
@@ -98,17 +98,15 @@ priv fn document(title: str, bad: bool, head: html.Html, live: html.Html) -> htm
     """
 }
 
-priv const ADD: str = "Paste one address, or a whole list"
-
 priv fn add_form() -> html.Html {
     html"""
     <section class="add">
       <form method="post" action="/add"><label for="sites">Watch a site</label>
         <div class="field"><textarea id="sites" name="sites" rows="1" required spellcheck="false" autocapitalize="off" placeholder="mysite.com"></textarea><button class="main">Add</button></div>
-        <small>$ADD. On a Mac, <code>bin/uptime add https://mysite.com</code> works too.</small></form>
+        <small>Paste one address, or a whole list.</small></form>
       <form method="get" action="/find"><label for="user">Find my sites on GitHub</label>
         <div class="field"><input id="user" name="user" required maxlength="39" spellcheck="false" autocapitalize="off" autocomplete="username" placeholder="GitHub username"><button>Find</button></div>
-        <small>Lists the websites on your own public repositories.</small></form>
+        <small>Reads the websites listed on your own public repositories.</small></form>
     </section>
     """
 }
@@ -183,7 +181,7 @@ pub fn site_page(url: str, hours: i64, now: i64, manage: bool) -> Option<html.Ht
     <header class="${if s.down { "bad" } else { "good" }}"><h1>${short_name(url)}</h1><p>${badge(state_of(s))} ${last_check(s)}</p>
       <div class="actions"><a class="button" id="visit" href="$url" rel="noreferrer noopener" target="_blank">Visit</a></div>$buttons</header>
     <nav class="tabs" aria-label="Period">$tabs</nav>
-    ${chart(points, hours, now)}
+    ${chart(points.view_of(), hours, now)}
     <dl class="tiles">${tile("Up, 24 hours", s.day)}${tile("Up, 7 days", s.week)}${tile("Up, 30 days", month)}</dl>
     <section><h2>Outages</h2>$outage_list</section>
     <details id="table"><summary>Show the chart as a table</summary><table><thead><tr><th>From</th><th>Response time</th><th>Failed checks</th></tr></thead><tbody>$table</tbody></table></details>

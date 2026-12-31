@@ -46,7 +46,7 @@ button.danger { background: var(--bad-mark); border-color: var(--bad-mark); colo
 .who span { display: block; color: var(--soft); font-size: .875rem; }
 .name { font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
 .name:hover { text-decoration: underline; }
-.strip { width: 100%; height: 1.75rem; display: block; }
+.strip { width: 100%; height: 1.75rem; display: block; border-bottom: 1px solid var(--line); }
 .strip rect { fill: var(--good-mark); }
 rect.failed { fill: var(--bad-mark); }
 dl { margin: 0; display: flex; gap: 1.25rem; font-variant-numeric: tabular-nums; }
@@ -58,13 +58,14 @@ dd { margin: 0; font-size: .9375rem; }
 .down::before { border-radius: 0; } .paused::before, .retry::before { background: none; border: 2px solid currentColor; }
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
 .site .actions { grid-column: 1 / -1; }
-.site .actions button, .site .actions .button { min-height: 2rem; padding: .125rem .625rem; font-size: .875rem; color: var(--soft); }
-.site .actions button:hover, .site .actions .button:hover { color: var(--ink); }
+.site .actions { gap: 1.25rem; }
+.site .actions button, .site .actions .button { min-height: 1.75rem; padding: 0; border: 0; background: none; font-size: .875rem; color: var(--soft); }
+.site .actions button:hover, .site .actions .button:hover { color: var(--ink); text-decoration: underline; }
 
 .add { display: grid; grid-template-columns: 3fr 2fr; gap: 1.5rem 2.5rem; }
 .add label { font-weight: 600; display: block; margin-bottom: .375rem; }
 .field { display: flex; gap: .5rem; align-items: flex-start; margin-bottom: .375rem; }
-.field input, .field textarea { flex: 1; min-width: 0; resize: vertical; field-sizing: content; max-height: 16rem; }
+.field input, .field textarea { flex: 1; min-width: 0; resize: none; field-sizing: content; max-height: 16rem; }
 ::placeholder { color: var(--soft); opacity: 1; }
 .found { margin-bottom: 1rem; } .found label { display: flex; gap: .75rem; padding: .625rem 1.25rem; cursor: pointer; overflow-wrap: anywhere; }
 .confirm { display: flex; gap: .5rem; }
@@ -76,7 +77,7 @@ dd { margin: 0; font-size: .9375rem; }
 .chart figcaption { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 #readout, .ends, .plot span { color: var(--soft); font-size: .875rem; font-variant-numeric: tabular-nums; }
 .plot { position: relative; padding-left: 4rem; } .plot span { position: absolute; left: 0; line-height: 1; } .plot .top { top: 0; } .plot .base { bottom: 0; }
-.plot svg { display: block; width: 100%; height: 12.5rem; overflow: visible; }
+.plot svg { display: block; width: 100%; height: 12.5rem; }
 .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .grid { stroke: var(--line); vector-effect: non-scaling-stroke; }
 .hit { fill: transparent; } .hit:hover { fill: var(--series); fill-opacity: .15; }
