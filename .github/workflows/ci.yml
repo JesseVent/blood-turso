@@ -25,5 +25,5 @@ jobs:
       - run: curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "$TURSO_TEST_URL/health"
       - run: blood check
       # live_tests.blood is left out: lint rejects tests that can skip.
-      - run: blood lint timelog turso/lib.blood turso/protocol.blood turso/turso_tests.blood
+      - run: blood lint timelog uptime turso/lib.blood turso/protocol.blood turso/turso_tests.blood
       - run: blood test

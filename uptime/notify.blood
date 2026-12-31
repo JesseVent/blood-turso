@@ -1,0 +1,16 @@
+/// Alerts on the machine this runs on.
+namespace uptime
+
+/// Prints every alert, and on a Mac also shows a notification.
+pub layer Alerts.Desktop: Alerts needs { std.sys.Process, std.sys.Stdio } {
+    fn send(title: str, text: str) {
+        std.sys.Stdio.eprintln("$title ($text)")
+        if std.os.target() is .MacOs {
+            // The words are arguments, not script text, so an address cannot inject AppleScript.
+            let cmd = std.sys.command("/usr/bin/osascript")
+            for a in ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title.clone(), text.clone()] { cmd.args.push(a.clone()) }
+            let shown: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if shown is .None { std.sys.Stdio.eprintln("  (the notification could not be shown)") }
+        }
+    }
+}

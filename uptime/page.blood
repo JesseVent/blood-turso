@@ -1,0 +1,87 @@
+/// The status page. It only reads, so it has no forms to protect.
+namespace uptime
+
+priv fn percent(p: Option<f64>) -> str {
+    match p { .Some(n) => "${html.format_f64(n, 2)}%", .None => "–" }
+}
+
+priv fn age(at: Option<i64>, now: i64) -> str {
+    let .Some(t) = at else { return "not checked yet" }
+    let s = now - t
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 172_800 { "${s / 3600} h ago" } else { "${s / 86_400} days ago" }
+}
+
+/// The class and label for a site. One failure is shown, but is not yet an outage.
+priv fn state(s: Status) -> (str, str) {
+    if s.checked_at is .None { return ("new", "Waiting") }
+    if s.down { return ("down", "Down") }
+    let n = s.recent.len()
+    if n > 0 && !s.recent[n - 1] { ("retry", "Rechecking") } else { ("up", "Up") }
+}
+
+priv fn card(s: Status, now: i64) -> html.Html {
+    let (class, label) = state(s)
+    let took = match s.ms { .Some(ms) => " in $ms ms", .None => "" }
+    let last = match s.detail { .Some(d) => "$d$took, ", .None => "" }
+    let strip = html.each(s.recent.view_of(), |ok: bool| -> html.Html {
+        if ok { html"<i class=\"ok\" title=\"up\"></i>" } else { html"<i class=\"bad\" title=\"failed\"></i>" }
+    })
+    html"""
+    <li>
+      <div class="top"><a href="${s.url}">${short_name(s.url)}</a><b class="$class">$label</b></div>
+      <div class="strip" role="img" aria-label="Checks in the last hour">$strip</div>
+      <div class="facts"><span>$last${age(s.checked_at, now)}</span><span>24 h ${percent(s.day)}</span><span>7 days ${percent(s.week)}</span></div>
+    </li>
+    """
+}
+
+priv fn document(all: Vec<Status>, now: i64) -> html.Html {
+    let down: u64 = 0
+    let unsettled = false
+    for s in all {
+        if s.down { down += 1 }
+        let (_, label) = state(s)
+        if label == "Waiting" || label == "Rechecking" { unsettled = true }
+    }
+    let title = if all.is_empty() { "Nothing to watch yet" } else if down > 0 { "$down down" } else if unsettled { "Checking" } else { "Everything is up" }
+    let list = html.each(all.view_of(), |s: Status| -> html.Html { card(s, now) })
+    let hint = html.when(all.is_empty(), || -> html.Html { html"<p>Add a site: <code>bin/uptime add https://example.com</code></p>" })
+    html"""
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="60"><title>$title</title>
+    <style>
+    :root { color-scheme: light dark; --line: #8884; --ok: #2e9e5b; --bad: #d93a3a; }
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.6rem; margin-bottom: 1.5rem; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { border-top: 1px solid var(--line); padding: 1rem 0; }
+    a { color: inherit; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+    a:hover, a:focus-visible { text-decoration: underline; }
+    .top, .facts { display: flex; gap: 1rem; flex-wrap: wrap; }
+    .top { justify-content: space-between; }
+    .up { color: var(--ok); } .down, .retry { color: var(--bad); }
+    .strip { display: flex; gap: 2px; height: 1.5rem; margin: .5rem 0; }
+    .strip i { flex: 0 1 8px; border-radius: 2px; background: var(--ok); } .strip .bad { background: var(--bad); }
+    .facts { font-size: .875rem; opacity: .75; } .facts span:first-child { flex: 1; }
+    </style></head>
+    <body><h1>$title</h1><ul>$list</ul>$hint</body></html>
+    """
+}
+
+/// Browsers share cookies between every port on localhost, so a developer's other apps can easily fill
+/// the default 8 KiB of headers. The page listens on this machine only, so a high limit is safe.
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions { config: http.Config { max_head: 1_048_576, max_headers: 100 } }
+}
+
+pub layer StatusPage: http.App needs { sql.Db, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        match (try statuses(now)) {
+            .Ok(all) => http.Response.html(200, document(all, now)),
+            .Err(_) => http.Response.text(502, "The database did not answer. Reload to try again.\n"),
+        }
+    }
+}

@@ -1,0 +1,63 @@
+/// Checks sites and decides when to raise an alert.
+namespace uptime
+
+/// Tells someone that a site went down or came back.
+pub service Alerts {
+    fn send(title: str, text: str)
+}
+
+/// Two failures in a row make an outage, so one dropped request does not.
+priv const FAILS_BEFORE_DOWN: i64 = 2
+
+priv fn reason(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "timed out",
+            .Dns { .. } => "name not found",
+            .Tls { .. } => "certificate or TLS problem",
+            .TooManyRedirects { .. } | .BadRedirect { .. } | .Downgrade { .. } => "bad redirect",
+            _ => "could not connect",
+        },
+        .Response { .. } => "unreadable reply",
+    }
+}
+
+/// Fetches `url` once, following redirects. Anything below status 400 counts as working.
+pub fn check_site(url: str) -> Check needs { http.Client, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 10_000 })
+    let (ok, detail) = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(resp) => (resp.status < 400, "status ${resp.status}"),
+        // The site answered, but with more than the client will hold.
+        .Err(.Response { status, kind: .BodyTooLarge { .. }, .. }) => (status < 400, "status $status"),
+        .Err(e) => (false, reason(e)),
+    }
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    Check { url: url.clone(), ok, ms: ms.to_i64(), detail }
+}
+
+priv fn after(site: Site, ok: bool) -> Site {
+    let fails = if ok { 0 } else { site.fails + 1 }
+    let down = if ok { false } else { site.down || fails >= FAILS_BEFORE_DOWN }
+    Site { url: site.url.clone(), fails, down, alerted: site.alerted }
+}
+
+/// Checks every site once, saves the results, then sends any alerts that are due.
+///
+/// Saving comes first, so when this machine is offline nothing is recorded or announced. An alert
+/// is due while `down` and `alerted` differ, so one missed after a save is sent in the next round.
+pub fn round(now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } {
+    let before = sites()?
+    if before.is_empty() { return }
+    let checks = std.tasks.par_map(before.view_of(), |s: Site| -> Check { check_site(s.url) })
+    let next: Vec<Site> = []
+    for i in 0..before.len() { next.push(after(before[i], checks[i].ok)) }
+    save_round(next.view_of(), checks.view_of(), now)?
+    for i in 0..next.len() {
+        let site = next[i]
+        if site.down == site.alerted { continue }
+        let name = short_name(site.url)
+        if site.down { Alerts.send("Down: $name", checks[i].detail) } else { Alerts.send("Back up: $name", checks[i].detail) }
+        mark_alerted(site)?
+    }
+}

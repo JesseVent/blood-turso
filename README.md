@@ -69,6 +69,20 @@ In tests, provide `sql.sqlite.Memory` instead of `turso.Open` and nothing touche
 
 Not supported: embedded replicas, offline sync, and migrations that switch `PRAGMA foreign_keys`.
 
+## Example: an uptime monitor
+
+[`uptime/`](uptime/) watches websites and tells you when one goes down.
+
+```sh
+blood build uptime.main -o bin/uptime
+bin/uptime add https://example.com
+bin/uptime run        # checks every minute, status page at http://localhost:8090
+```
+
+Two failed checks in a row count as down. You get one alert when a site goes down and one when it comes back: a notification on a Mac, printed text elsewhere. If the database cannot be reached, nothing is recorded or announced. The page has no login, so it listens on this machine only.
+
+(`uptime` alone runs the command built into macOS and Linux, so use `bin/uptime`.)
+
 ## Example: a shared time log
 
 ```sh

@@ -1,0 +1,182 @@
+/// No test here touches the network: sites are stubs and the database is in memory.
+namespace uptime
+
+priv const A: str = "https://a.test/"
+priv const B: str = "https://b.test/"
+priv const NOW: i64 = 1_800_000_000
+
+priv service Sent {
+    fn all() -> Vec<str>
+}
+
+priv layer Alerts.Recorded: Alerts, Sent {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn send(title: str, _text: str) { std.sync.Shared.with_mutex(log, { mut l => l.push(title.clone()) }) }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(log, { l => l.clone() }) }
+}
+
+/// A database whose batches never arrive.
+priv layer Unsaved: sql.Db needs { sql.Db } {
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail .Connection }
+    ..
+}
+
+priv fn site_is(url: str, status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, status, "hi")
+}
+
+priv fn page() -> str needs { http.App } {
+    let resp = http.call(.Get, "/")
+    match resp.body { .Text(t) => t.clone(), _ => "" }
+}
+
+test "one failure is not an outage, two are, and each change is announced once" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Recorded } {
+        setup()?
+        assert add_site(A)?
+        site_is(A, 200)
+        round(NOW)?
+        site_is(A, 500)
+        round(NOW + 60)?
+        assert Sent.all() == []
+        round(NOW + 120)?
+        round(NOW + 180)?
+        assert Sent.all() == ["Down: a.test"]
+        site_is(A, 200)
+        round(NOW + 240)?
+        round(NOW + 300)?
+        assert Sent.all() == ["Down: a.test", "Back up: a.test"]
+    }
+}
+
+test "a blip between good checks is never announced" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Recorded } {
+        setup()?
+        assert add_site(A)?
+        for i in 0..4 {
+            site_is(A, if i % 2 == 0 { 500u16 } else { 200u16 })
+            round(NOW + i.to_i64() * 60)?
+        }
+        assert Sent.all() == []
+    }
+}
+
+test "nothing is announced until it is saved, and then it still is" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()), Alerts.Recorded } {
+        setup()?
+        assert add_site(A)?
+        site_is(A, 500)
+        round(NOW)?
+        provide { Unsaved } { assert (try round(NOW + 60)) == .Err(sql.Error.Connection) }
+        assert Sent.all() == []
+        round(NOW + 120)?
+        assert Sent.all() == ["Down: a.test"]
+    }
+}
+
+test "what counts as working" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        let cases: Vec<(u16, bool)> = [(200, true), (204, true), (404, false), (500, false), (503, false)]
+        for (status, ok) in cases {
+            site_is(A, status)
+            assert check_site(A).ok == ok
+        }
+        site_is(A, 503)
+        assert check_site(A).detail == "status 503"
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Get, .Any, .Timeout { phase: .Total })
+        assert !check_site(A).ok
+        assert check_site(A).detail == "timed out"
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Get, .Any, .Connect { detail: "refused" })
+        assert !check_site(A).ok
+        assert check_site(A).detail == "could not connect"
+    }
+}
+
+test "a redirect is followed to where it leads" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", B)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: A }, 302, headers, []))
+        http.ClientStubCtrl.on(.Get, .Url { url: B }, 200, "hi")
+        assert check_site(A).ok
+        assert check_site(A).url == A
+    }
+}
+
+test "sites are kept once, and only web addresses are accepted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        setup()?
+        assert add_site(A)?
+        assert add_site(A)?
+        for bad in ["", "a.test", "ftp://a.test", "javascript:alert(1)", "https://"] { assert !add_site(bad)? }
+        assert sites()? == [Site { url: A, fails: 0, down: false, alerted: false }]
+        assert remove_site(A)?
+        assert !remove_site(A)?
+        assert sites()?.is_empty()
+    }
+}
+
+test "uptime counts only the checks that were made" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        assert add_site(A)?
+        assert add_site(B)?
+        let a = [Site { url: A, fails: 0, down: false, alerted: false }]
+        let good = [Check { url: A, ok: true, ms: 100, detail: "status 200" }]
+        let bad = [Check { url: A, ok: false, ms: 5, detail: "status 500" }]
+        // Three days ago: one good, one bad. Then a gap. In the last few minutes: three good, one bad.
+        save_round(a, good, NOW - 259_200)?
+        save_round(a, bad, NOW - 259_140)?
+        save_round(a, bad, NOW - 180)?
+        save_round(a, good, NOW - 120)?
+        save_round(a, good, NOW - 60)?
+        save_round(a, good, NOW)?
+        let all = statuses(NOW)?
+        assert all.len() == 2
+        assert all[0].url == A
+        assert all[0].day == .Some(75.0)
+        assert all[0].week == .Some(4.0 / 6.0 * 100.0)
+        assert all[0].recent == [false, true, true, true]
+        assert all[0].ms == .Some(100)
+        assert all[0].checked_at == .Some(NOW)
+        assert all[1] == Status { url: B, down: false, checked_at: .None, ms: .None, detail: .None, day: .None, week: .None, recent: [] }
+    }
+}
+
+test "checks older than 30 days are dropped" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        assert add_site(A)?
+        let a = [Site { url: A, fails: 0, down: false, alerted: false }]
+        let good = [Check { url: A, ok: true, ms: 1, detail: "" }]
+        save_round(a, good, NOW - 31 * 86_400)?
+        save_round(a, good, NOW - 29 * 86_400)?
+        save_round(a, good, NOW)?
+        assert sql.scalar<i64>("SELECT count(*) FROM uptime_check", [])? == 2
+    }
+}
+
+test "the page shows each site, and a hostile address stays text" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, StatusPage } {
+        setup()?
+        assert page().contains("uptime add")
+        assert add_site(A)?
+        let hostile = "https://x.test/<script>alert(1)</script>"
+        assert !add_site(hostile)?
+        // Even if one got into the database another way, the page must not run it.
+        let _ = sql"INSERT INTO uptime_site(url) VALUES ($hostile)".exec()?
+        save_round([Site { url: A, fails: 2, down: true, alerted: false }], [Check { url: A, ok: false, ms: 7, detail: "status 500" }], std.sys.Clock.wall().ns / 1_000_000_000)?
+        let text = page()
+        assert text.contains("a.test")
+        assert text.contains("status 500")
+        assert !text.contains("<script>alert")
+        assert text.contains("&lt;script&gt;alert(1)")
+        assert http.call(.Get, "/nope").status == 404
+    }
+}
