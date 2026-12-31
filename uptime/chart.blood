@@ -1,9 +1,95 @@
 /// Charts drawn as SVG on the server.
 namespace uptime
 
+priv const WIDE: f64 = 1000.0
+priv const HIGH: f64 = 200.0
+
+priv fn px(n: f64) -> str { html.format_f64(n, 1) }
+
+priv fn x_of(at: i64, from: i64, to: i64) -> f64 { (at - from).to_f64() / (to - from).to_f64() * WIDE }
+
 /// SVG paths for the response times, in a box 1000 wide and 200 high. A slice with no checks, or
 /// none that worked, breaks the line. `top` is the value at the top of the box.
-pub fn line_paths(_points: [Point], _from: i64, _to: i64, _step: i64, _top: f64) -> Vec<str> { [] }
+pub fn line_paths(points: [Point], from: i64, to: i64, step: i64, top: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = ""
+    let last: i64 = 0
+    let count: u64 = 0
+    for p in points {
+        let .Some(ms) = p.ms else { continue }
+        // The middle of the slice.
+        let x = px(x_of(p.at + step / 2, from, to))
+        let y = px(HIGH - ms / top * HIGH)
+        if count > 0 && p.at - last == step {
+            path.push(" L$x $y")
+        } else {
+            if count > 0 { out.push(path.clone()) }
+            // The zero-length line shows a lone slice as a dot.
+            path = "M$x $y h0"
+        }
+        count += 1
+        last = p.at
+    }
+    if count > 0 { out.push(path) }
+    out
+}
 
 /// A round number at or above `ms` for the top of the axis.
-pub fn axis_top(_ms: f64) -> f64 { 0.0 }
+pub fn axis_top(ms: f64) -> f64 {
+    let unit: f64 = 10.0
+    loop {
+        for n in [1.0f64, 2.0, 5.0] { if n * unit >= ms { return n * unit } }
+        unit = unit * 10.0
+    }
+}
+
+/// Response time over the last `hours`, with a red mark under each slice that had a failure.
+pub fn chart(points: Vec<Point>, hours: i64, now: i64) -> html.Html {
+    let step = step_for(hours)
+    let from = now - hours * 3600
+    let highest = 0.0
+    for p in points { if p.ms is .Some(ms) && ms > highest { highest = ms } }
+    let top = axis_top(highest)
+    let wide = px(step.to_f64() / (hours * 3600).to_f64() * WIDE)
+    let lines = html.each(line_paths(points.view_of(), from, now, step, top).view_of(), |d: str| -> html.Html { html"<path class=\"line\" d=\"$d\"/>" })
+    let slices = html.each(points.view_of(), |p: Point| -> html.Html {
+        let x = px(x_of(p.at, from, now))
+        let value = match p.ms { .Some(ms) => "${html.format_f64(ms, 0)} ms", .None => "no answer" }
+        let said = if p.ok == p.total { value } else { "$value, ${p.total - p.ok} of ${p.total} checks failed" }
+        let mark = html.when(p.ok < p.total, || -> html.Html { html"<rect class=\"failed\" x=\"$x\" y=\"190\" width=\"$wide\" height=\"10\"/>" })
+        html"$mark<rect class=\"hit\" x=\"$x\" y=\"0\" width=\"$wide\" height=\"200\" data-at=\"${iso(p.at)}\" data-said=\"$said\"/>"
+    })
+    let summary = "Response time over the last ${period_name(hours)}, up to ${html.format_f64(highest, 0)} ms"
+    html"""
+    <figure class="chart">
+      <figcaption><b>Response time</b><span id="readout">Point at the chart to read a value</span></figcaption>
+      <div class="plot"><span class="top">${html.format_f64(top, 0)} ms</span><span class="base">0</span>
+      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="$summary"><path class="grid" d="M0 0.5 H1000 M0 100 H1000 M0 199.5 H1000"/>$lines$slices</svg></div>
+      <div class="ends">${moment(from)}<span>now</span></div>
+    </figure>
+    """
+}
+
+/// The last hour as bars: taller is slower, and red is a failed check.
+pub fn strip(s: Status) -> html.Html {
+    let n = s.recent.len()
+    let skip = if n > 60 { n - 60 } else { 0 }
+    let slowest: i64 = 1
+    for ms in s.recent_ms { if ms > slowest { slowest = ms } }
+    let bars: Vec<html.Html> = []
+    for i in skip..n {
+        let x = (60 - (n - skip) + (i - skip)) * 5
+        let ms = s.recent_ms[i]
+        if s.recent[i] {
+            let h = 4.0 + ms.to_f64() / slowest.to_f64() * 20.0
+            bars.push(html"<rect x=\"$x\" y=\"${px(24.0 - h)}\" width=\"3\" height=\"${px(h)}\" rx=\"1\"><title>$ms ms</title></rect>")
+        } else {
+            bars.push(html"<rect class=\"failed\" x=\"$x\" y=\"0\" width=\"3\" height=\"24\" rx=\"1\"><title>failed</title></rect>")
+        }
+    }
+    let all = html.join(bars.view_of(), html.Html.empty())
+    html"<svg class=\"strip\" viewBox=\"0 0 300 24\" role=\"img\" aria-label=\"The last hour of checks\">$all</svg>"
+}
+
+/// Where the chart begins: `hours` ago, or where the history starts if that is later.
+pub fn chart_start(_points: [Point], _hours: i64, _now: i64) -> i64 { 0 }

@@ -1,71 +1,226 @@
-/// The status page. It only reads, so it has no forms to protect.
+/// The pages, and the read-only [[StatusPage]].
 namespace uptime
 
+/// A time, as UTC text. The script on the page rewrites it in the reader's own time zone.
+pub fn moment(at: i64) -> html.Html { html"<time datetime=\"${iso(at)}\">${iso(at)}</time>" }
+
+pub fn iso(at: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }) }
+
+pub fn period_name(hours: i64) -> str { if hours <= 24 { "24 hours" } else if hours <= 168 { "7 days" } else { "30 days" } }
+
 priv fn percent(p: Option<f64>) -> str {
-    match p { .Some(n) => "${html.format_f64(n, 2)}%", .None => "–" }
+    let .Some(n) = p else { return "–" }
+    // 99.996 must not round up to a perfect score.
+    if n < 100.0 && n > 99.99 { return "99.99%" }
+    if n == 100.0 { "100%" } else { "${html.format_f64(n, 2)}%" }
 }
 
-priv fn age(at: Option<i64>, now: i64) -> str {
-    let .Some(t) = at else { return "not checked yet" }
-    let s = now - t
-    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 172_800 { "${s / 3600} h ago" } else { "${s / 86_400} days ago" }
+/// Seconds as "3 min" or "2 h 5 min".
+priv fn length(seconds: i64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "$minutes min" }
+    let hours = minutes / 60
+    if hours < 48 { "$hours h ${minutes % 60} min" } else { "${hours / 24} days" }
 }
 
-/// The class and label for a site. One failure is shown, but is not yet an outage.
-priv fn state(s: Status) -> (str, str) {
-    if s.checked_at is .None { return ("new", "Waiting") }
-    if s.down { return ("down", "Down") }
+@derive(Copy, Eq)
+priv enum State { Down, Rechecking, Up, Waiting, Paused }
+
+priv const ORDER: [State; 5] = [State.Down, State.Rechecking, State.Waiting, State.Up, State.Paused]
+
+/// One failure is shown, but is not yet an outage.
+priv fn state_of(s: Status) -> State {
+    if s.paused { return .Paused }
+    if s.checked_at is .None { return .Waiting }
+    if s.down { return .Down }
     let n = s.recent.len()
-    if n > 0 && !s.recent[n - 1] { ("retry", "Rechecking") } else { ("up", "Up") }
+    if n > 0 && !s.recent[n - 1] { .Rechecking } else { .Up }
 }
 
-priv fn card(s: Status, now: i64) -> html.Html {
-    let (class, label) = state(s)
-    let took = match s.ms { .Some(ms) => " in $ms ms", .None => "" }
-    let last = match s.detail { .Some(d) => "$d$took, ", .None => "" }
-    let strip = html.each(s.recent.view_of(), |ok: bool| -> html.Html {
-        if ok { html"<i class=\"ok\" title=\"up\"></i>" } else { html"<i class=\"bad\" title=\"failed\"></i>" }
-    })
+priv fn badge(state: State) -> html.Html {
+    let (class, label) = match state {
+        .Down => ("down", "Down"),
+        .Rechecking => ("retry", "Rechecking"),
+        .Up => ("up", "Up"),
+        .Waiting => ("wait", "Checking"),
+        .Paused => ("paused", "Paused"),
+    }
+    html"<b class=\"state $class\">$label</b>"
+}
+
+pub fn site_link(url: str) -> str {
+    let out = "/site?url="
+    std.enc.push_percent(mut out, url, .Component)
+    out
+}
+
+priv fn action(path: str, label: str, url: str, back: str) -> html.Html {
+    let name = "$label ${short_name(url)}"
+    html"<form method=\"post\" action=\"$path\"><input type=\"hidden\" name=\"url\" value=\"$url\"><input type=\"hidden\" name=\"back\" value=\"$back\"><button id=\"$path $url\" aria-label=\"$name\">$label</button></form>"
+}
+
+priv fn actions(s: Status, back: str) -> html.Html {
+    let toggle = if s.paused { action("/resume", "Resume", s.url, back) } else { action("/pause", "Pause", s.url, back) }
+    let check = html.when(!s.paused, || -> html.Html { action("/check", "Check now", s.url, back) })
+    let remove = site_link(s.url).replace("/site?", "/remove?")
+    html"<div class=\"actions\">$check$toggle<a class=\"button\" id=\"remove ${s.url}\" href=\"$remove\" aria-label=\"Remove ${short_name(s.url)}\">Remove</a></div>"
+}
+
+priv fn last_check(s: Status) -> html.Html {
+    let .Some(at) = s.checked_at else { return html"<span>First check on its way</span>" }
+    let detail = s.detail ?? ""
+    let took = if detail.starts_with("status") { " in ${s.ms ?? 0} ms" } else { "" }
+    html"<span>$detail$took, <time data-ago datetime=\"${iso(at)}\">${iso(at)}</time></span>"
+}
+
+priv fn row(s: Status, manage: bool) -> html.Html {
+    let buttons = html.when(manage, || -> html.Html { actions(s, "") })
     html"""
-    <li>
-      <div class="top"><a href="${s.url}">${short_name(s.url)}</a><b class="$class">$label</b></div>
-      <div class="strip" role="img" aria-label="Checks in the last hour">$strip</div>
-      <div class="facts"><span>$last${age(s.checked_at, now)}</span><span>24 h ${percent(s.day)}</span><span>7 days ${percent(s.week)}</span></div>
+    <li class="site">
+      <div class="who"><a class="name" id="open ${s.url}" href="${site_link(s.url)}">${short_name(s.url)}</a>${last_check(s)}</div>
+      ${strip(s)}
+      <dl><div><dt>24 h</dt><dd>${percent(s.day)}</dd></div><div><dt>7 days</dt><dd>${percent(s.week)}</dd></div></dl>
+      ${badge(state_of(s))}
+      $buttons
     </li>
     """
 }
 
-priv fn document(all: Vec<Status>, now: i64) -> html.Html {
-    let down: u64 = 0
-    let unsettled = false
-    for s in all {
-        if s.down { down += 1 }
-        let (_, label) = state(s)
-        if label == "Waiting" || label == "Rechecking" { unsettled = true }
-    }
-    let title = if all.is_empty() { "Nothing to watch yet" } else if down > 0 { "$down down" } else if unsettled { "Checking" } else { "Everything is up" }
-    let list = html.each(all.view_of(), |s: Status| -> html.Html { card(s, now) })
-    let hint = html.when(all.is_empty(), || -> html.Html { html"<p>Add a site: <code>bin/uptime add https://example.com</code></p>" })
+/// Wraps `body` in the page. Only `live` is replaced when the page updates itself.
+priv fn document(title: str, bad: bool, head: html.Html, live: html.Html) -> html.Html {
+    let icon = if bad { "/icon.svg?down" } else { "/icon.svg" }
     html"""
     <!DOCTYPE html>
-    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="60"><title>$title</title>
-    <style>
-    :root { color-scheme: light dark; --line: #8884; --ok: #2e9e5b; --bad: #d93a3a; }
-    body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
-    h1 { font-size: 1.6rem; margin-bottom: 1.5rem; }
-    ul { list-style: none; padding: 0; margin: 0; }
-    li { border-top: 1px solid var(--line); padding: 1rem 0; }
-    a { color: inherit; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
-    a:hover, a:focus-visible { text-decoration: underline; }
-    .top, .facts { display: flex; gap: 1rem; flex-wrap: wrap; }
-    .top { justify-content: space-between; }
-    .up { color: var(--ok); } .down, .retry { color: var(--bad); }
-    .strip { display: flex; gap: 2px; height: 1.5rem; margin: .5rem 0; }
-    .strip i { flex: 0 1 8px; border-radius: 2px; background: var(--ok); } .strip .bad { background: var(--bad); }
-    .facts { font-size: .875rem; opacity: .75; } .facts span:first-child { flex: 1; }
-    </style></head>
-    <body><h1>$title</h1><ul>$list</ul>$hint</body></html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>$title</title>
+    <link rel="icon" href="$icon"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+    <body><p id="offline" role="alert" hidden>The app is not running, so this page is out of date.</p><main>$head<div id="live">$live</div></main></body></html>
     """
+}
+
+priv const ADD: str = "Paste one address, or a whole list"
+
+priv fn add_form() -> html.Html {
+    html"""
+    <section class="add">
+      <form method="post" action="/add"><label for="sites">Watch a site</label>
+        <div class="field"><textarea id="sites" name="sites" rows="1" required spellcheck="false" autocapitalize="off" placeholder="mysite.com"></textarea><button class="main">Add</button></div>
+        <small>$ADD. On a Mac, <code>bin/uptime add https://mysite.com</code> works too.</small></form>
+      <form method="get" action="/find"><label for="user">Find my sites on GitHub</label>
+        <div class="field"><input id="user" name="user" required maxlength="39" spellcheck="false" autocapitalize="off" autocomplete="username" placeholder="GitHub username"><button>Find</button></div>
+        <small>Lists the websites on your own public repositories.</small></form>
+    </section>
+    """
+}
+
+/// The overview. `notice` says what the last action did.
+pub fn overview(all: Vec<Status>, notice: html.Html, manage: bool) -> html.Html {
+    let sorted: Vec<html.Html> = []
+    let down: u64 = 0
+    let unsettled: u64 = 0
+    let paused: u64 = 0
+    for want in ORDER {
+        for s in all {
+            if state_of(s) != want { continue }
+            sorted.push(row(s, manage))
+            match want {
+                .Down => down += 1,
+                .Rechecking | .Waiting => unsettled += 1,
+                .Paused => paused += 1,
+                .Up => (),
+            }
+        }
+    }
+    let watched = all.len() - paused
+    let title = if all.is_empty() { "Nothing to watch yet" } else if down == 1 { "1 site is down" } else if down > 1 { "$down sites are down" } else if unsettled > 0 { "Checking $unsettled of $watched" } else if watched == 0 { "Everything is paused" } else { "Everything is up" }
+    let rest = if paused > 0 { ", $paused paused" } else { "" }
+    let plural = if watched == 1 { "site" } else { "sites" }
+    let count = if all.is_empty() { if manage { "Add your first one and see how it is doing within seconds." } else { "Add one with bin/uptime add https://mysite.com" } } else { "$watched $plural checked every minute$rest" }
+    let list = html.when(!all.is_empty(), || -> html.Html { html"<ul class=\"sites\">${html.join(sorted.view_of(), html.Html.empty())}</ul>" })
+    let tone = if down > 0 { "bad" } else { "good" }
+    let form = html.when(manage, || -> html.Html { add_form() })
+    document("$title · Uptime", down > 0, html"$notice$form", html"<header class=\"$tone\"><h1>$title</h1><p>$count</p></header>$list")
+}
+
+priv fn tile(label: str, value: Option<f64>) -> html.Html { html"<div><dt>$label</dt><dd>${percent(value)}</dd></div>" }
+
+priv fn share(points: Vec<Point>) -> Option<f64> {
+    let ok: i64 = 0
+    let total: i64 = 0
+    for p in points {
+        ok += p.ok
+        total += p.total
+    }
+    if total == 0 { .None } else { .Some(ok.to_f64() / total.to_f64() * 100.0) }
+}
+
+priv fn outage_row(o: Outage, now: i64) -> html.Html {
+    let lasted = length((o.ended_at ?? now) - o.began_at)
+    let end = if o.ended_at is .None { html"<b class=\"state down\">Still down</b>" } else { html"" }
+    html"<li>${moment(o.began_at)}<span>${o.reason}</span><span>$lasted</span>$end</li>"
+}
+
+/// One site's page, or `None` if it is not watched.
+pub fn site_page(url: str, hours: i64, now: i64, manage: bool) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+    let all = statuses(now)?
+    let found: Option<Status> = .None
+    for s in all { if s.url == url { found = .Some(s.clone()) } }
+    let .Some(s) = found else { return .None }
+    let points = history(url, hours, now)?
+    let month = share(history(url, 720, now)?)
+    let past = outages(url)?
+    let tabs = html.each([24i64, 168i64, 720i64], |h: i64| -> html.Html {
+        let link = "${site_link(url)}&hours=$h"
+        if h == hours { html"<a aria-current=\"page\" href=\"$link\">${period_name(h)}</a>" } else { html"<a href=\"$link\">${period_name(h)}</a>" }
+    })
+    let table = html.each(points.view_of(), |p: Point| -> html.Html {
+        let ms = match p.ms { .Some(n) => "${html.format_f64(n, 0)} ms", .None => "–" }
+        html"<tr><td>${moment(p.at)}</td><td>$ms</td><td>${p.total - p.ok} of ${p.total}</td></tr>"
+    })
+    let outage_list = if past.is_empty() { html"<p class=\"quiet\">None recorded.</p>" } else { html"<ol class=\"outages\">${html.each(past.view_of(), |o: Outage| -> html.Html { outage_row(o, now) })}</ol>" }
+    let buttons = html.when(manage, || -> html.Html { actions(s, "site") })
+    let live = html"""
+    <header class="${if s.down { "bad" } else { "good" }}"><h1>${short_name(url)}</h1><p>${badge(state_of(s))} ${last_check(s)}</p>
+      <div class="actions"><a class="button" id="visit" href="$url" rel="noreferrer noopener" target="_blank">Visit</a></div>$buttons</header>
+    <nav class="tabs" aria-label="Period">$tabs</nav>
+    ${chart(points, hours, now)}
+    <dl class="tiles">${tile("Up, 24 hours", s.day)}${tile("Up, 7 days", s.week)}${tile("Up, 30 days", month)}</dl>
+    <section><h2>Outages</h2>$outage_list</section>
+    <details id="table"><summary>Show the chart as a table</summary><table><thead><tr><th>From</th><th>Response time</th><th>Failed checks</th></tr></thead><tbody>$table</tbody></table></details>
+    """
+    .Some(document("${short_name(url)} · Uptime", s.down, html"<a class=\"back\" href=\"/\">All sites</a>", live))
+}
+
+/// A page that asks or tells one thing.
+pub fn plain_page(title: str, body: html.Html) -> html.Html {
+    document("$title · Uptime", false, html"<a class=\"back\" href=\"/\">All sites</a><header><h1>$title</h1></header>$body", html"")
+}
+
+/// The value of `key` in the address, decoded.
+pub fn query_value(req: http.Request, key: str) -> Option<str> {
+    let text = std.bytes.to_str(req.query()) catch { std.Malformed { .. } => return .None }
+    http.Form.get_cloned(http.Form.parse(text).view_of(), key)
+}
+
+/// 24, 168 or 720, whatever the address says.
+pub fn query_hours(req: http.Request) -> i64 {
+    match query_value(req, "hours") ?? "" { "168" => 168, "720" => 720, _ => 24 }
+}
+
+/// No other site may frame the page or run anything in it.
+pub fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn database_error() -> http.Response {
+    guarded(http.Response.text(502, "The database did not answer. Reload to try again.\n"))
+}
+
+pub fn not_watched() -> http.Response {
+    guarded(http.Response.html(404, plain_page("Not on your list", html"<p>This site is not being watched. It may have been removed.</p>")))
 }
 
 /// Browsers share cookies between every port on localhost, so a developer's other apps can easily fill
@@ -74,14 +229,31 @@ pub fn serve_options() -> http.ServeOptions {
     http.ServeOptions { config: http.Config { max_head: 1_048_576, max_headers: 100 } }
 }
 
+/// The pages without any way to change them, plus the files they use.
 pub layer StatusPage: http.App needs { sql.Db, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/site", 1)?
+        b.add(.Get, "/style.css", 2)?
+        b.add(.Get, "/app.js", 3)?
+        b.add(.Get, "/icon.svg", 4)?
+    }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let now = std.sys.Clock.wall().ns / 1_000_000_000
-        match (try statuses(now)) {
-            .Ok(all) => http.Response.html(200, document(all, now)),
-            .Err(_) => http.Response.text(502, "The database did not answer. Reload to try again.\n"),
+        match req.route_id() {
+            2 => guarded(http.Response.text(200, STYLE.clone()).with_content_type("text/css; charset=utf-8")),
+            3 => guarded(http.Response.text(200, SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8")),
+            4 => guarded(http.Response.text(200, icon(req.query().len > 0)).with_content_type("image/svg+xml")),
+            1 => match (try site_page(query_value(req, "url") ?? "", query_hours(req), now, false)) {
+                .Ok(.Some(page)) => guarded(http.Response.html(200, page)),
+                .Ok(.None) => not_watched(),
+                .Err(_) => database_error(),
+            },
+            _ => match (try statuses(now)) {
+                .Ok(all) => guarded(http.Response.html(200, overview(all, html"", false))),
+                .Err(_) => database_error(),
+            },
         }
     }
 }

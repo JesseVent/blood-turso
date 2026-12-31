@@ -1,5 +1,73 @@
 /// Starts the app at login on a Mac.
 namespace uptime
 
+priv const LABEL: str = "dev.blood.uptime"
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
 /// The launchd file. The settings file is loaded when the app starts, so no secret is copied here.
-pub fn login_item(_program: str, _settings: str, _log: str) -> str { "" }
+pub fn login_item(program: str, settings: str, log: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>Label</key><string>$LABEL</string>
+      <key>ProgramArguments</key><array>
+        <string>/bin/zsh</string><string>-c</string><string>source "$$1"; exec "$$0" run</string>
+        <string>${xml(program)}</string>
+        <string>${xml(settings)}</string>
+      </array>
+      <key>RunAtLoad</key><true/>
+      <key>KeepAlive</key><true/>
+      <key>StandardErrorPath</key><string>${xml(log)}</string>
+      <key>StandardOutPath</key><string>${xml(log)}</string>
+    </dict></plist>
+    """
+}
+
+priv fn launchctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/launchctl")
+    for a in args { cmd.args.push(a.clone()) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    ran is .Some
+}
+
+priv fn domain() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/id")
+    cmd.args.push("-u")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let id = match out { .Some(o) => o.stdout.trim(), .None => "" }
+    "gui/$id"
+}
+
+priv fn item_path(home: str) -> str { "$home/Library/LaunchAgents/$LABEL.plist" }
+
+/// An absolute form of `path`, as launchd starts in another folder.
+priv fn absolute(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { path.clone() } else { "${std.sys.Env.var("PWD") ?? ""}/$path" }
+}
+
+/// Starts the app now and at every login. `settings` is a shell file that exports the Turso address and token.
+pub fn install(settings: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let program = match std.os.argv0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }
+        if home.is_empty() || program.is_empty() || !std.sys.Fs.exists(absolute(settings))? { return "could not find $settings\n" }
+        std.sys.Fs.make_dir_all("$home/Library/LaunchAgents")?
+        std.sys.write_text(item_path(home), login_item(absolute(program), absolute(settings), "$home/Library/Logs/uptime.log"))?
+        let user = domain()
+        // Replace a copy that is already running. There may be none.
+        let _ = launchctl(["bootout", "$user/$LABEL"])
+        if launchctl(["bootstrap", user.clone(), item_path(home)]) { return "running now and at every login: http://localhost:8090\n" }
+        return "launchd did not accept ${item_path(home)}\n"
+    }
+    "starting at login works only on a Mac\n"
+}
+
+pub fn uninstall() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = item_path(std.sys.Env.var("HOME") ?? "")
+    if !std.sys.Fs.exists(path)? { return "it was not set to start at login\n" }
+    let _ = launchctl(["bootout", "${domain()}/$LABEL"])
+    std.sys.Fs.remove(path)?
+    "stopped, and it will not start at login\n"
+}

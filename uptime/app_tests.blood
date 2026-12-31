@@ -154,7 +154,7 @@ test "history averages working checks and leaves out empty slices" {
         setup()?
         assert add_site(A)?
         let site = [Site { url: A, fails: 0, down: false, alerted: false }]
-        let start = NOW / 14_400 * 14_400 - 36_000
+        let start = NOW / 14_400 * 14_400 - 43_200
         let made: Vec<(i64, bool, i64)> = [(start, true, 100), (start + 60, true, 300), (start + 120, false, 9_000), (start + 7_200, false, 50)]
         for (at, ok, ms) in made {
             save_round(site, [Check { url: A, ok, ms, detail: "" }], at)?

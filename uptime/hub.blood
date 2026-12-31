@@ -12,9 +12,19 @@ pub shareable service Hub {
     fn version() -> u64
 }
 
+priv struct HubState { asked: Vec<str> = [], version: u64 = 1 }
+
+priv fn new_hub() -> std.sync.Shared<std.sync.Mutex<HubState>> { std.sync.Shared.new_mutex<HubState>(HubState {}) }
+
 pub layer Hub.Memory: Hub {
-    fn ask(_urls: [str]) {}
-    fn take() -> Vec<str> { [] }
-    fn changed() {}
-    fn version() -> u64 { 0 }
+    let state: std.sync.Shared<std.sync.Mutex<HubState>> = new_hub()
+
+    fn ask(urls: [str]) {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            for u in urls { if !st.asked.contains(u) { st.asked.push(u.clone()) } }
+        })
+    }
+    fn take() -> Vec<str> { std.sync.Shared.with_mutex(state, { mut st => std.mem.take(mut st.asked) }) }
+    fn changed() { std.sync.Shared.with_mutex(state, { mut st => st.version += 1 }) }
+    fn version() -> u64 { std.sync.Shared.with_mutex(state, { st => st.version }) }
 }
