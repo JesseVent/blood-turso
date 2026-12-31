@@ -1,13 +1,105 @@
+/// `uptime add URL`, `uptime remove URL`, `uptime status`, `uptime run`.
 namespace uptime
 
-pub fn greet() -> str {
-    "hello from uptime\n"
+priv const PORT: u16 = 8090
+
+priv const USAGE: str = "usage: bin/uptime add URL | remove URL | status | run\nneeds TURSO_DATABASE_URL, and TURSO_AUTH_TOKEN for Turso Cloud"
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn failure(e: sql.Error) -> str needs { turso.ServerErrors } {
+    match turso.ServerErrors.last() { .Some(s) => "$e: ${s.message}", .None => "$e" }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn command(args: Vec<str>) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    setup()?
+    match args[0] {
+        "add" => if add_site(args[1])? { "watching ${args[1]}\n" } else { "not a web address: ${args[1]}\n" },
+        "remove" => if remove_site(args[1])? { "stopped watching ${args[1]}\n" } else { "was not watching ${args[1]}\n" },
+        _ => {
+            let out = ""
+            for s in statuses(unix_now())? {
+                let state = if s.checked_at is .None { "new " } else if s.down { "DOWN" } else { "up  " }
+                out.push("$state  ${s.url}  ${s.detail ?? "not checked yet"}\n")
+            }
+            if out.is_empty() { "nothing to watch yet\n" } else { out }
+        }
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from uptime\n"
+/// Checks every minute until cancelled. A failed round is reported and the next one still runs.
+priv fn watch() needs { sql.Db, turso.ServerErrors, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Alerts } fails { std.tasks.Cancelled } {
+    loop {
+        match (try round(unix_now())) {
+            .Ok(_) => (),
+            .Err(e) => std.sys.Stdio.eprintln("this round was not finished: ${failure(e)}"),
+        }
+        std.tasks.sleep(std.time.seconds(60))?
+    }
+}
+
+priv fn valid(args: Vec<str>) -> bool {
+    if args.len() == 2 { return (args[0] == "add" || args[0] == "remove") && !args[1].is_empty() }
+    args.len() == 1 && (args[0] == "status" || args[0] == "run")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let args = std.os.args()
+        let url = std.sys.Env.var("TURSO_DATABASE_URL") ?? ""
+        if !valid(args) || url.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let config = turso.Config { url, token: std.sys.Env.var("TURSO_AUTH_TOKEN") ?? "" }
+        // The database token must not travel unencrypted, except to a server on this machine.
+        let local = config.url.starts_with("http://127.0.0.1:") || config.url.starts_with("http://localhost:")
+        let to_db = http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
+        // Watched sites are the user's choice, so any address is allowed and no token is sent.
+        let to_sites = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        try {
+            provide { http.Client.Reactor(to_db), turso.Open(config) } {
+                if args[0] != "run" {
+                    match (try command(args)) {
+                        .Ok(text) => std.sys.Stdio.write_out(text)?,
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("uptime: ${failure(e)}")
+                            return 1
+                        }
+                    }
+                    return 0
+                }
+                if (try setup()) is .Err(e) {
+                    std.sys.Stdio.eprintln("uptime: ${failure(e)}")
+                    return 1
+                }
+            }
+            std.sys.Stdio.eprintln("http://localhost:$PORT  (Ctrl-C to stop)")
+            // Each side gets its own database connection, so a slow round never holds up the page.
+            all {
+                {
+                    provide { http.Client.Reactor(to_db), turso.Open(config) } {
+                        provide { http.Client.Reactor(to_sites), Alerts.Desktop } { watch()? }
+                    }
+                },
+                {
+                    provide { http.Client.Reactor(to_db), turso.Open(config), StatusPage } { http.serve(PORT)? }
+                },
+            }
+            0
+        } catch {
+            sql.Error.Usage => {
+                std.sys.Stdio.eprintln("uptime: TURSO_DATABASE_URL is not a libsql://, https:// or http:// address")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("uptime: could not use port $PORT. Is it already running?")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("uptime: stopped unexpectedly")
+                1
+            }
+        }
+    }
 }

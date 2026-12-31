@@ -167,7 +167,10 @@ test "the page shows each site, and a hostile address stays text" {
         setup()?
         assert page().contains("uptime add")
         assert add_site(A)?
-        assert add_site("https://x.test/<script>alert(1)</script>")?
+        let hostile = "https://x.test/<script>alert(1)</script>"
+        assert !add_site(hostile)?
+        // Even if one got into the database another way, the page must not run it.
+        let _ = sql"INSERT INTO uptime_site(url) VALUES ($hostile)".exec()?
         save_round([Site { url: A, fails: 2, down: true, alerted: false }], [Check { url: A, ok: false, ms: 7, detail: "status 500" }], std.sys.Clock.wall().ns / 1_000_000_000)?
         let text = page()
         assert text.contains("a.test")

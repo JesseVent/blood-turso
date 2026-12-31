@@ -22,17 +22,87 @@ pub struct Status {
     recent: Vec<bool>,
 }
 
-pub fn setup() needs { sql.Db } fails { sql.Error } { fail .Internal }
+/// `uptime_check` keeps each check for the recent strip. `uptime_hour` keeps hourly totals, so a week
+/// of uptime is a few hundred rows to read rather than ten thousand.
+pub fn setup() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS uptime_site(url TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, last_at INTEGER, last_ms INTEGER, last_detail TEXT);
+        CREATE TABLE IF NOT EXISTS uptime_check(id INTEGER PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS uptime_check_at ON uptime_check(at);
+        CREATE TABLE IF NOT EXISTS uptime_hour(url TEXT NOT NULL, hour INTEGER NOT NULL, ok INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(url, hour));
+        """)?
+}
 
 /// Starts watching `url`. Returns false if it is not an `http://` or `https://` address.
-pub fn add_site(_url: str) -> bool needs { sql.Db } fails { sql.Error } { fail .Internal }
+pub fn add_site(url: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if (try http.parse_url(url)).is_err() { return false }
+    let _ = sql"INSERT INTO uptime_site(url) VALUES ($url) ON CONFLICT DO NOTHING".exec()?
+    true
+}
 
 /// Stops watching `url` and deletes its history. Returns false if it was not watched.
-pub fn remove_site(_url: str) -> bool needs { sql.Db } fails { sql.Error } { fail .Internal }
+pub fn remove_site(url: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"DELETE FROM uptime_check WHERE url = $url")?
+        let _ = tx.exec(sql"DELETE FROM uptime_hour WHERE url = $url")?
+        tx.exec(sql"DELETE FROM uptime_site WHERE url = $url")? > 0
+    })?
+}
 
-pub fn sites() -> Vec<Site> needs { sql.Db } fails { sql.Error } { fail .Internal }
+pub fn sites() -> Vec<Site> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT url, fails, down, alerted FROM uptime_site ORDER BY url".query_as<Site>()?
+}
 
 /// Saves one round of checks made at `now` (Unix seconds) and drops checks older than 30 days.
-pub fn save_round(_sites: [Site], _checks: [Check], _now: i64) needs { sql.Db } fails { sql.Error } { fail .Internal }
+/// `sites[i]` is the state after `checks[i]`. A site removed since the round began is skipped.
+pub fn save_round(sites: [Site], checks: [Check], now: i64) needs { sql.Db } fails { sql.Error } {
+    let hour = now / 3600
+    let b = sql.batch()
+    for i in 0..checks.len() {
+        let c = checks[i]
+        let _ = b.exec(sql"UPDATE uptime_site SET fails = ${sites[i].fails}, down = ${sites[i].down}, last_at = $now, last_ms = ${c.ms}, last_detail = ${c.detail} WHERE url = ${c.url}")
+        let _ = b.exec(sql"INSERT INTO uptime_check(url, at, ok) SELECT url, $now, ${c.ok} FROM uptime_site WHERE url = ${c.url}")
+        let _ = b.exec(sql"INSERT INTO uptime_hour(url, hour, ok, total) SELECT url, $hour, ${c.ok}, 1 FROM uptime_site WHERE url = ${c.url} ON CONFLICT(url, hour) DO UPDATE SET ok = ok + excluded.ok, total = total + 1")
+    }
+    let _ = b.exec(sql"DELETE FROM uptime_check WHERE at < ${now - 30 * 86_400}")
+    let _ = b.run()?
+}
 
-pub fn statuses(_now: i64) -> Vec<Status> needs { sql.Db } fails { sql.Error } { fail .Internal }
+/// Records that the current state of `site` has been announced.
+pub fn mark_alerted(site: Site) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE uptime_site SET alerted = ${site.down} WHERE url = ${site.url}".exec()?
+}
+
+@derive(sql.Row)
+priv struct Summary { url: str, down: bool, checked_at: Option<i64>, ms: Option<i64>, detail: Option<str>, day: Option<f64>, week: Option<f64> }
+
+@derive(sql.Row)
+priv struct Recent { url: str, ok: bool }
+
+/// Every site with its uptime, and its checks from the last hour, oldest first.
+pub fn statuses(now: i64) -> Vec<Status> needs { sql.Db } fails { sql.Error } {
+    let day = now / 3600 - 24
+    let week = now / 3600 - 168
+    let rows = sql"""
+        SELECT s.url AS url, s.down AS down, s.last_at AS checked_at, s.last_ms AS ms, s.last_detail AS detail,
+            sum(CASE WHEN h.hour > $day THEN h.ok END) * 1.0 / sum(CASE WHEN h.hour > $day THEN h.total END) * 100 AS day,
+            sum(h.ok) * 1.0 / sum(h.total) * 100 AS week
+        FROM uptime_site s LEFT JOIN uptime_hour h ON h.url = s.url AND h.hour > $week
+        GROUP BY s.url ORDER BY s.url
+        """.query_as<Summary>()?
+    let checks = sql"SELECT url, ok FROM uptime_check WHERE at > ${now - 3600} ORDER BY at".query_as<Recent>()?
+    let out: Vec<Status> = []
+    for row in rows {
+        let recent: Vec<bool> = []
+        for c in checks { if c.url == row.url { recent.push(c.ok) } }
+        out.push(Status { url: row.url.clone(), down: row.down, checked_at: row.checked_at, ms: row.ms, detail: row.detail.clone(), day: row.day, week: row.week, recent })
+    }
+    out
+}
+
+/// The address without its scheme, for people to read.
+pub fn short_name(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let name = url[from..url.len()]
+    if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
+}
