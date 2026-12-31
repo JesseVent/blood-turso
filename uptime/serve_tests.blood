@@ -1,0 +1,29 @@
+/// The real server on a free port of this machine.
+namespace uptime
+
+priv fn fetch_with_cookies(port: u16, size: u64) -> u16 needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let cookies = "x="
+    for _ in 0..size { cookies.push("a") }
+    http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/").with_header("Cookie", cookies)?)?.status
+}
+
+test "a browser carrying cookies from many other localhost apps still gets the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        for size in [0u64, 12_000u64, 200_000u64] {
+            let listener = http.listen(0)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let status: u16 = race {
+                { fetch_with_cookies(port, size)? },
+                {
+                    provide { sql.sqlite.Memory, StatusPage } {
+                        setup()?
+                        http.serve_on(listener, serve_options(), |_ms: u64| -> http.TickAction { .Continue })?
+                        0u16
+                    }
+                },
+            }
+            assert status == 200
+        }
+    }
+}
