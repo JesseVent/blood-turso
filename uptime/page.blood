@@ -68,7 +68,11 @@ priv fn document(all: Vec<Status>, now: i64) -> html.Html {
     """
 }
 
-pub fn serve_options() -> http.ServeOptions { http.ServeOptions {} }
+/// Browsers share cookies between every port on localhost, so a developer's other apps can easily fill
+/// the default 8 KiB of headers. The page listens on this machine only, so a high limit is safe.
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions { config: http.Config { max_head: 1_048_576, max_headers: 100 } }
+}
 
 pub layer StatusPage: http.App needs { sql.Db, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
