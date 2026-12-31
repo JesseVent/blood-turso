@@ -2,7 +2,7 @@
 
 A [Turso](https://turso.tech) and libSQL client for the [Blood](https://github.com/anomalyco/blood) language. It plugs into Blood's `sql` library, so code written for `sql.Db` runs on Turso unchanged.
 
-> **Early.** Built for Blood 0.0.28, which is pre-alpha and changes often. Tested against `libsql-server`. Not yet tested with a real Turso Cloud database.
+> **Early.** Built for Blood 0.0.28, which is pre-alpha and changes often. Tested against `libsql-server` and Turso Cloud.
 
 ## Use it
 
