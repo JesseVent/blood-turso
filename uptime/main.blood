@@ -83,7 +83,7 @@ pub fn main() -> u8 {
                     }
                 },
                 {
-                    provide { http.Client.Reactor(to_db), turso.Open(config), StatusPage } { http.serve(PORT)? }
+                    provide { http.Client.Reactor(to_db), turso.Open(config), StatusPage } { http.serve_with(PORT, serve_options(), |_ms: u64| -> http.TickAction { .Continue })? }
                 },
             }
             0

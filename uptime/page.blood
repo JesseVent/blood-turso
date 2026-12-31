@@ -68,6 +68,8 @@ priv fn document(all: Vec<Status>, now: i64) -> html.Html {
     """
 }
 
+pub fn serve_options() -> http.ServeOptions { http.ServeOptions {} }
+
 pub layer StatusPage: http.App needs { sql.Db, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
     fn handle(mut req: http.Request) -> http.Response {
