@@ -1,0 +1,32 @@
+namespace timelog
+
+test "starting something stops what was running" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        start("write docs", 1_000)?
+        start("review", 1_000 + 3_600)?
+        assert stop(1_000 + 3_600 + 300)? == .Some("review")
+        assert report(99_999)? == "1h00m  write docs\n0h05m  review\n"
+    }
+}
+
+test "a running entry counts up to now and repeats add up" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        start("a", 0)?
+        assert stop(600)? == .Some("a")
+        start("a", 1_000)?
+        assert report(1_000 + 6_600)? == "2h00m  a (running)\n"
+    }
+}
+
+test "stopping with nothing running changes nothing, and setup can run again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        setup()?
+        assert stop(5)? == .None
+        start("a", 0)?
+        setup()?
+        assert stop(60)? == .Some("a")
+        assert report(60)? == "0h01m  a\n"
+    }
+}
