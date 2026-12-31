@@ -1,0 +1,11 @@
+namespace uptime
+
+test "each drawing is one whole SVG element" {
+    let s = Status { url: A, down: false, checked_at: .None, ms: .None, detail: .None, day: .None, week: .None, recent: [true], recent_ms: [5] }
+    let bars = strip(s).as_str().to_owned()
+    assert bars.starts_with("<svg class=\"strip\"")
+    assert bars.split("</svg>").len() == 2
+    let full = chart([], 24, NOW).as_str().to_owned()
+    assert full.split("<svg ").len() == 2
+    assert full.split("</svg>").len() == 2
+}
