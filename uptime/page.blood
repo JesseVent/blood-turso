@@ -1,0 +1,7 @@
+/// The status page.
+namespace uptime
+
+pub layer StatusPage: http.App needs { sql.Db, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(500, "not written yet\n") }
+}

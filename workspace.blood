@@ -1,5 +1,5 @@
 Workspace {
-    members: ["turso", "timelog"]
+    members: ["turso", "timelog", "uptime"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["tls.awslc", "tls"], source: .Blood, caps: [.Fs] }

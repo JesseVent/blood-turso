@@ -1,0 +1,14 @@
+/// Watches websites, keeps their history in Turso, and serves a status page.
+Package {
+    name: "uptime"
+    version: "0.1.0"
+    entry: "uptime.main"
+    deps: [
+        Dep { name: "turso", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

@@ -1,0 +1,38 @@
+/// Sites and their history. Needs only `sql.Db`.
+namespace uptime
+
+/// A watched site. `down` is the settled state; `alerted` is the state last announced.
+@derive(sql.Row, Eq, Show)
+pub struct Site { url: str, fails: i64, down: bool, alerted: bool }
+
+/// The result of one check.
+@derive(Eq, Show)
+pub struct Check { url: str, ok: bool, ms: i64, detail: str }
+
+/// What the status page shows for one site. The percentages are `None` before the first check.
+@derive(Eq, Show)
+pub struct Status {
+    url: str,
+    down: bool,
+    checked_at: Option<i64>,
+    ms: Option<i64>,
+    detail: Option<str>,
+    day: Option<f64>,
+    week: Option<f64>,
+    recent: Vec<bool>,
+}
+
+pub fn setup() needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Starts watching `url`. Returns false if it is not an `http://` or `https://` address.
+pub fn add_site(_url: str) -> bool needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Stops watching `url` and deletes its history. Returns false if it was not watched.
+pub fn remove_site(_url: str) -> bool needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+pub fn sites() -> Vec<Site> needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+/// Saves one round of checks made at `now` (Unix seconds) and drops checks older than 30 days.
+pub fn save_round(_sites: [Site], _checks: [Check], _now: i64) needs { sql.Db } fails { sql.Error } { fail .Internal }
+
+pub fn statuses(_now: i64) -> Vec<Status> needs { sql.Db } fails { sql.Error } { fail .Internal }

@@ -1,0 +1,12 @@
+/// Checks sites and decides when to raise an alert.
+namespace uptime
+
+/// Tells someone that a site went down or came back.
+pub service Alerts {
+    fn send(title: str, text: str)
+}
+
+pub fn check_site(_url: str) -> Check needs { http.Client, std.sys.Clock } { Check { url: "", ok: false, ms: 0, detail: "" } }
+
+/// Checks every site once, saves the results, then sends any alerts that are due.
+pub fn round(_now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, Alerts } fails { sql.Error } { fail .Internal }
